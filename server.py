@@ -162,6 +162,23 @@ def _is_llama_cpp(cfg: dict[str, Any]) -> bool:
     return host in ("127.0.0.1", "localhost", "::1")
 
 
+def _is_openrouter(cfg: dict[str, Any]) -> bool:
+    host = (urllib.parse.urlparse(str(cfg.get("llm_url") or "")).hostname or "").lower()
+    return host == "openrouter.ai" or host.endswith(".openrouter.ai")
+
+
+def _is_openai_api(cfg: dict[str, Any]) -> bool:
+    host = (urllib.parse.urlparse(str(cfg.get("llm_url") or "")).hostname or "").lower()
+    return host == "api.openai.com" or host.endswith(".openai.com")
+
+
+def _uses_max_completion_tokens(cfg: dict[str, Any], model_id: str) -> bool:
+    if not _is_openai_api(cfg):
+        return False
+    mid = str(model_id or "").strip().lower()
+    return any(m in mid for m in ("o1", "o3", "o4", "gpt-5"))
+
+
 def _resolve_model_name(cfg: dict[str, Any]) -> str:
     chosen = str(cfg.get("model") or "").strip()
     if chosen:
@@ -253,23 +270,34 @@ def _build_chat_payload(
     enable_thinking: bool = False,
     reasoning_effort: str = "off",
     available_context_tokens: int | None = None,
+    exact_max_tokens: bool = False,
+    reasoning_budget_tokens: int | None = None,
 ) -> dict[str, Any]:
     effort = (reasoning_effort or ("medium" if enable_thinking else "off")).strip().lower()
     if effort not in _CANONICAL_EFFORT_ORDER:
         effort = "medium" if enable_thinking else "off"
     thinking_on = effort != "off"
+    model_id = _resolve_model_name(cfg)
     payload: dict[str, Any] = {
-        "model": _resolve_model_name(cfg),
+        "model": model_id,
         "messages": messages,
         "stream": stream,
         "temperature": temperature,
     }
     if max_tokens is not None:
-        payload["max_tokens"] = _effective_upstream_max_tokens(
-            max_tokens,
-            effort,
-            available_context_tokens=available_context_tokens,
+        effective_max = (
+            max_tokens
+            if exact_max_tokens
+            else _effective_upstream_max_tokens(
+                max_tokens,
+                effort,
+                available_context_tokens=available_context_tokens,
+            )
         )
+        if _uses_max_completion_tokens(cfg, model_id):
+            payload["max_completion_tokens"] = effective_max
+        else:
+            payload["max_tokens"] = effective_max
     if top_p is not None:
         payload["top_p"] = top_p
     if presence_penalty is not None:
@@ -277,6 +305,7 @@ def _build_chat_payload(
     if frequency_penalty is not None:
         payload["frequency_penalty"] = frequency_penalty
     if _is_llama_cpp(cfg):
+        payload["cache_prompt"] = True
         if top_k is not None:
             payload["top_k"] = top_k
         if repeat_penalty is not None:
@@ -284,8 +313,17 @@ def _build_chat_payload(
         payload["chat_template_kwargs"] = {"enable_thinking": thinking_on}
         if thinking_on:
             payload["reasoning_effort"] = effort
+            payload["reasoning_budget_tokens"] = (
+                reasoning_budget_tokens if reasoning_budget_tokens is not None else -1
+            )
     elif thinking_on:
-        payload["reasoning_effort"] = effort
+        if _is_openrouter(cfg):
+            if reasoning_budget_tokens is not None:
+                payload["reasoning"] = {"max_tokens": reasoning_budget_tokens}
+            else:
+                payload["reasoning"] = {"effort": effort}
+        else:
+            payload["reasoning_effort"] = effort
     return payload
 
 
@@ -1881,11 +1919,12 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
         def _stream_llm_turn(
             turn_payload: dict[str, Any],
             *,
-            thinking_only: bool = False,
+            max_content_tokens: int | None = None,
         ) -> tuple[bool, str | None, bool]:
             """Stream one /chat/completions turn, returning (ok, finish_reason, client_disconnected)."""
             conn: http.client.HTTPConnection | None = None
             turn_finish_reason: str | None = None
+            content_tokens_seen = 0
             try:
                 conn_cls = (
                     http.client.HTTPSConnection
@@ -1937,16 +1976,17 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
 
                     tok = delta.get("content")
                     if tok:
-                        if thinking_only:
-                            # Thinking phase finished once the model begins emitting content;
-                            # abort Turn 1 so Turn 2 can generate output within max_tokens.
-                            break
                         collected_tokens.append(tok)
                         if not prefix_flushed:
                             if len("".join(collected_tokens)) >= 100:
                                 _flush_continue_prefix()
                         else:
                             self._send_sse_event("token", {"token": tok})
+                        if max_content_tokens is not None and max_content_tokens > 0:
+                            content_tokens_seen += 1 if len(tok) <= 16 else max(1, (len(tok) + 3) // 4)
+                            if content_tokens_seen >= max_content_tokens:
+                                turn_finish_reason = "length"
+                                break
 
                 return True, turn_finish_reason, False
             except (BrokenPipeError, ConnectionResetError):
@@ -1956,10 +1996,7 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                     self._send_sse_event(
                         "error",
                         {
-                            "message": (
-                                f"Could not reach llama-server at {LLM_URL}: {e}. "
-                                "Make sure serve-gemma4-26b-96k.sh is running."
-                            )
+                            "message": f"Could not reach LLM endpoint at {active_url}: {e}."
                         },
                     )
                 except Exception:
@@ -1973,13 +2010,23 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                         pass
 
         if thinking_on:
-            # Turn 1: thinking only, unrestricted (no max_tokens cap).
-            turn1_payload = _build_chat_payload(
+            # Single-turn generation keeps token-0 reasoning_effort constant for KV prompt caching
+            # while enforcing Thinking Limit (reasoning_budget_tokens) and Response Length independently.
+            upstream_max_tokens = (
+                None
+                if _is_llama_cpp(cfg)
+                else (
+                    (settings.thinking_max_tokens + settings.max_tokens)
+                    if settings.thinking_max_tokens is not None
+                    else None
+                )
+            )
+            payload = _build_chat_payload(
                 cfg,
                 messages,
                 stream=True,
                 temperature=settings.temperature,
-                max_tokens=None,
+                max_tokens=upstream_max_tokens,
                 top_p=settings.top_p,
                 top_k=settings.top_k,
                 repeat_penalty=settings.repeat_penalty,
@@ -1987,40 +2034,15 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                 frequency_penalty=settings.frequency_penalty,
                 enable_thinking=thinking_on,
                 reasoning_effort=effort,
+                reasoning_budget_tokens=settings.thinking_max_tokens,
+                exact_max_tokens=True,
             )
-            ok, _, client_disconnected = _stream_llm_turn(turn1_payload, thinking_only=True)
-            if client_disconnected:
-                pass
-            elif not ok:
+            ok, finish_reason, client_disconnected = _stream_llm_turn(
+                payload,
+                max_content_tokens=settings.max_tokens,
+            )
+            if not ok and not client_disconnected:
                 return
-            else:
-                # Turn 2: output only, thinking disabled, restricted to response length.
-                turn2_messages = [dict(m) for m in messages]
-                reasoning_text = "".join(collected_reasoning).strip()
-                if reasoning_text and turn2_messages:
-                    turn2_messages[-1]["content"] = (
-                        f"{turn2_messages[-1]['content']}\n\n"
-                        "[Internal Reasoning (already completed — do NOT repeat or output this "
-                        "reasoning; write ONLY the final story response directly):\n"
-                        f"{reasoning_text}]"
-                    )
-                turn2_payload = _build_chat_payload(
-                    cfg,
-                    turn2_messages,
-                    stream=True,
-                    temperature=settings.temperature,
-                    max_tokens=settings.max_tokens,
-                    top_p=settings.top_p,
-                    top_k=settings.top_k,
-                    repeat_penalty=settings.repeat_penalty,
-                    presence_penalty=settings.presence_penalty,
-                    frequency_penalty=settings.frequency_penalty,
-                    enable_thinking=False,
-                    reasoning_effort="off",
-                )
-                ok, finish_reason, client_disconnected = _stream_llm_turn(turn2_payload)
-                if not ok and not client_disconnected:
-                    return
         else:
             payload = _build_chat_payload(
                 cfg,

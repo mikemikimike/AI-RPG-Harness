@@ -1902,6 +1902,173 @@ class TestServerAPI(unittest.TestCase):
         )
         self.assertEqual(server._infer_thinking_mode_from_model("muse-12b"), "none")
 
+    def test_llama_supported_effort_levels_and_coercion(self):
+        captured_payloads = []
+
+        class MockQwen4Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path == "/health":
+                    self._send(200, {"status": "ok"})
+                elif self.path == "/v1/models":
+                    self._send(200, {"data": [{"id": "qwen4-35b-a3b"}]})
+                elif self.path == "/props":
+                    self._send(200, {
+                        "default_generation_settings": {"n_ctx": 32768},
+                        "chat_template_caps": {
+                            "supports_reasoning_effort": True,
+                            "reasoning_effort_levels": ["low", "high", "xhigh"],
+                            "reasoning_effort_rejected": ["minimal", "medium", "max"],
+                        },
+                    })
+                else:
+                    self._send(404, {"error": "not found"})
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+                captured_payloads.append(body)
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                chunks = [
+                    {"choices": [{"delta": {"reasoning_content": "Thinking concisely."}}]},
+                    {"choices": [{"delta": {"content": "You step inside."}}]},
+                    {"choices": [{"delta": {}, "finish_reason": "stop"}]},
+                ]
+                for chunk in chunks:
+                    self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode("utf-8"))
+                    self.wfile.flush()
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+
+            def _send(self, code, payload):
+                raw = json.dumps(payload).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def log_message(self, fmt, *args):
+                pass
+
+        mock_llm = ThreadingHTTPServer(("127.0.0.1", 0), MockQwen4Handler)
+        mock_port = mock_llm.server_address[1]
+        mock_url = f"http://127.0.0.1:{mock_port}"
+        threading.Thread(target=mock_llm.serve_forever, daemon=True).start()
+        orig_llm_url = server.LLM_URL
+        server.LLM_URL = mock_url
+        try:
+            st, status = self._req("GET", "/api/llm/status")
+            self.assertEqual(st, 200)
+            self.assertEqual(status["thinking_mode"], "effort")
+            self.assertEqual(status["thinking_levels"], ["off", "low", "high", "xhigh"])
+            self.assertNotIn("medium", status["thinking_levels"])
+            self.assertEqual(server._resolve_supported_effort("medium", mock_url), "low")
+            self.assertEqual(server._resolve_supported_effort("max", mock_url), "xhigh")
+
+            _, created = self._req("POST", "/api/stories", {"scenario_id": "tavern"})
+            story_id = created["story"]["id"]
+            self._req(
+                "PATCH",
+                f"/api/stories/{story_id}",
+                {"settings": {"reasoning_effort": "medium", "enable_thinking": True}},
+            )
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{self.port}/api/stories/{story_id}/generate",
+                data=json.dumps({"mode": "do", "text": "enter the tavern"}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                resp.read()
+
+            self.assertEqual(len(captured_payloads), 1)
+            self.assertEqual(captured_payloads[0]["reasoning_effort"], "low")
+            self.assertTrue(captured_payloads[0]["cache_prompt"])
+            self.assertEqual(captured_payloads[0]["reasoning_budget_tokens"], -1)
+            self.assertNotIn("max_tokens", captured_payloads[0])
+        finally:
+            server._detected_llama_urls.discard(mock_url)
+            server._discovered_models_cache.pop(mock_url, None)
+            server._discovered_max_ctx_cache.pop(mock_url, None)
+            server._discovered_thinking_mode_cache.pop(mock_url, None)
+            server._discovered_thinking_levels_cache.pop(mock_url, None)
+            server.LLM_URL = orig_llm_url
+            mock_llm.shutdown()
+            mock_llm.server_close()
+
+    def test_cloud_api_thinking_payloads_and_levels(self):
+        msgs = [{"role": "user", "content": "Hello"}]
+        # 1. OpenRouter: uses reasoning={"max_tokens": ...} or {"effort": ...}, no llama.cpp-only fields
+        or_cfg = {
+            "llm_url": "https://openrouter.ai/api/v1",
+            "api_key": "sk-or-test",
+            "model": "anthropic/claude-sonnet-4",
+            "provider_type": "auto",
+        }
+        p_or_budget = server._build_chat_payload(
+            or_cfg,
+            msgs,
+            stream=True,
+            max_tokens=832,
+            enable_thinking=True,
+            reasoning_effort="high",
+            exact_max_tokens=True,
+            reasoning_budget_tokens=512,
+        )
+        self.assertEqual(p_or_budget["reasoning"], {"max_tokens": 512})
+        self.assertEqual(p_or_budget["max_tokens"], 832)
+        self.assertNotIn("reasoning_effort", p_or_budget)
+        for llama_key in ("cache_prompt", "top_k", "repeat_penalty", "chat_template_kwargs", "reasoning_budget_tokens"):
+            self.assertNotIn(llama_key, p_or_budget)
+
+        p_or_effort = server._build_chat_payload(
+            or_cfg,
+            msgs,
+            stream=True,
+            max_tokens=None,
+            enable_thinking=True,
+            reasoning_effort="high",
+            exact_max_tokens=True,
+            reasoning_budget_tokens=None,
+        )
+        self.assertEqual(p_or_effort["reasoning"], {"effort": "high"})
+        self.assertNotIn("max_tokens", p_or_effort)
+
+        # 2. OpenAI reasoning models (o1/o3/o4/gpt-5): max_completion_tokens + reasoning_effort
+        oai_cfg = {
+            "llm_url": "https://api.openai.com/v1",
+            "api_key": "sk-test",
+            "model": "o3-mini",
+            "provider_type": "auto",
+        }
+        p_oai = server._build_chat_payload(
+            oai_cfg,
+            msgs,
+            stream=True,
+            max_tokens=1024,
+            enable_thinking=True,
+            reasoning_effort=server._resolve_supported_effort("xhigh", oai_cfg["llm_url"], model_id="o3-mini"),
+            exact_max_tokens=True,
+        )
+        self.assertEqual(p_oai["max_completion_tokens"], 1024)
+        self.assertNotIn("max_tokens", p_oai)
+        self.assertEqual(p_oai["reasoning_effort"], "high")
+        self.assertNotIn("reasoning", p_oai)
+        self.assertNotIn("cache_prompt", p_oai)
+
+        # 3. Cloud Qwen4 effort detection & coercion
+        self.assertEqual(server._infer_thinking_mode_from_model("qwen/qwen4-35b-a3b"), "effort")
+        self.assertEqual(
+            server._infer_thinking_levels_from_model("qwen/qwen4-35b-a3b", "effort"),
+            ["off", "low", "high", "xhigh"],
+        )
+        self.assertEqual(
+            server._resolve_supported_effort("medium", "https://openrouter.ai/api/v1", model_id="qwen/qwen4-35b-a3b"),
+            "low",
+        )
+
     def test_final_say_turn_has_immediate_continuation_directive(self):
         story = harness.Story(
             id="test-say-cont",
@@ -1929,13 +2096,13 @@ class TestServerAPI(unittest.TestCase):
         self.assertNotIn("Continue immediately after the player's action/dialogue above", prior_say_user)
         self.assertIn("Continue immediately after the player's action/dialogue above", msgs2[-1]["content"])
 
-    def test_thinking_and_output_use_separate_turns(self):
+    def test_thinking_and_output_independent_limits_single_turn(self):
         _, created = self._req("POST", "/api/stories", {"scenario_id": "tavern"})
         story_id = created["story"]["id"]
         self._req(
             "PATCH",
             f"/api/stories/{story_id}",
-            {"settings": {"max_tokens": 12, "reasoning_effort": "medium", "enable_thinking": True}},
+            {"settings": {"max_tokens": 3, "reasoning_effort": "medium", "enable_thinking": True}},
         )
 
         captured_payloads = []
@@ -1948,20 +2115,16 @@ class TestServerAPI(unittest.TestCase):
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
                 self.end_headers()
-                if len(captured_payloads) == 1:
-                    # Turn 1: thinking, unrestricted; content after reasoning triggers Turn 1 abort.
-                    chunks = [
-                        {"choices": [{"delta": {"reasoning_content": "Let me think carefully about every detail here. " * 4}}]},
-                        {"choices": [{"delta": {"content": "Turn 1 draft should not be emitted."}}]},
-                        {"choices": [{"delta": {}, "finish_reason": "stop"}]},
-                    ]
-                else:
-                    # Turn 2: output only, restricted to response length.
-                    chunks = [
-                        {"choices": [{"delta": {"content": "The door creaks open. "}}]},
-                        {"choices": [{"delta": {"content": "A cold draft sweeps across the floorboards."}}]},
-                        {"choices": [{"delta": {}, "finish_reason": "stop"}]},
-                    ]
+                # Heavy reasoning must NOT eat into the 3-token content limit;
+                # 4th+ content chunks must be stopped by max_content_tokens=3.
+                chunks = [
+                    *[{"choices": [{"delta": {"reasoning_content": f"Step {i}. "}}]} for i in range(20)],
+                    {"choices": [{"delta": {"content": "The door "}}]},
+                    {"choices": [{"delta": {"content": "creaks open."}}]},
+                    {"choices": [{"delta": {"content": " Silence"}}]},
+                    {"choices": [{"delta": {"content": " should not appear."}}]},
+                    {"choices": [{"delta": {}, "finish_reason": "stop"}]},
+                ]
                 for chunk in chunks:
                     try:
                         self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode("utf-8"))
@@ -1992,25 +2155,59 @@ class TestServerAPI(unittest.TestCase):
             with urllib.request.urlopen(req, timeout=5) as resp:
                 raw_sse = resp.read().decode("utf-8")
 
-            self.assertEqual(len(captured_payloads), 2)
-            # Turn 1: thinking enabled, unrestricted (no max_tokens)
-            self.assertNotIn("max_tokens", captured_payloads[0])
+            self.assertEqual(len(captured_payloads), 1)
+            self.assertTrue(captured_payloads[0]["cache_prompt"])
             self.assertTrue(captured_payloads[0]["chat_template_kwargs"]["enable_thinking"])
             self.assertEqual(captured_payloads[0]["reasoning_effort"], "medium")
-
-            # Turn 2: thinking disabled, restricted to response length, receives Turn 1 reasoning
-            self.assertEqual(captured_payloads[1]["max_tokens"], 12)
-            self.assertFalse(captured_payloads[1]["chat_template_kwargs"]["enable_thinking"])
-            self.assertNotIn("reasoning_effort", captured_payloads[1])
-            self.assertIn(
-                "Let me think carefully about every detail here.",
-                captured_payloads[1]["messages"][-1]["content"],
-            )
+            self.assertEqual(captured_payloads[0]["reasoning_budget_tokens"], -1)
+            self.assertNotIn("max_tokens", captured_payloads[0])
 
             self.assertIn("event: reasoning", raw_sse)
             self.assertIn("The door creaks open.", raw_sse)
-            self.assertIn("A cold draft sweeps across the floorboards.", raw_sse)
-            self.assertNotIn("Turn 1 draft should not be emitted.", raw_sse)
+            self.assertNotIn("should not appear.", raw_sse)
+
+            # StorySettings thinking_max_tokens normalization & native reasoning_budget_tokens
+            self.assertIsNone(harness.StorySettings().thinking_max_tokens)
+            for inf_val in (None, "", "inf", "∞", "unlimited", 0, -5):
+                self.assertIsNone(harness.StorySettings.from_dict({"thinking_max_tokens": inf_val}).thinking_max_tokens)
+            self.assertEqual(harness.StorySettings.from_dict({"thinking_max_tokens": 10}).thinking_max_tokens, 64)
+            self.assertEqual(harness.StorySettings.from_dict({"thinking_max_tokens": 512}).thinking_max_tokens, 512)
+
+            self._req(
+                "PATCH",
+                f"/api/stories/{story_id}",
+                {"settings": {"thinking_max_tokens": 256, "max_tokens": 12, "reasoning_effort": "medium", "enable_thinking": True}},
+            )
+            captured_payloads.clear()
+            req2 = urllib.request.Request(
+                f"http://127.0.0.1:{self.port}/api/stories/{story_id}/generate",
+                data=json.dumps({"mode": "do", "text": "peer inside"}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req2, timeout=5) as resp2:
+                resp2.read()
+            self.assertEqual(len(captured_payloads), 1)
+            self.assertEqual(captured_payloads[0]["reasoning_budget_tokens"], 256)
+            self.assertNotIn("max_tokens", captured_payloads[0])
+
+            self._req(
+                "PATCH",
+                f"/api/stories/{story_id}",
+                {"settings": {"thinking_max_tokens": None}},
+            )
+            captured_payloads.clear()
+            req3 = urllib.request.Request(
+                f"http://127.0.0.1:{self.port}/api/stories/{story_id}/generate",
+                data=json.dumps({"mode": "do", "text": "step forward"}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req3, timeout=5) as resp3:
+                resp3.read()
+            self.assertEqual(len(captured_payloads), 1)
+            self.assertEqual(captured_payloads[0]["reasoning_budget_tokens"], -1)
+            self.assertNotIn("max_tokens", captured_payloads[0])
         finally:
             server.LLM_URL = orig_llm_url
             mock_llm.shutdown()
