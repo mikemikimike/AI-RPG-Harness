@@ -2213,6 +2213,147 @@ class TestServerAPI(unittest.TestCase):
             mock_llm.shutdown()
             mock_llm.server_close()
 
+    def test_generation_continues_after_client_disconnect_and_resumes(self):
+        import time
+
+        _, created = self._req("POST", "/api/stories", {"scenario_id": "tavern"})
+        story_id = created["story"]["id"]
+        self._req(
+            "PATCH",
+            f"/api/stories/{story_id}",
+            {"settings": {"reasoning_effort": "medium", "enable_thinking": True}},
+        )
+
+        stop_test_mode = False
+
+        class MockSlowLLMHandler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                self.rfile.read(length)
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                if not stop_test_mode:
+                    chunks = [
+                        {"choices": [{"delta": {"reasoning_content": "Weighing options."}}]},
+                        {"choices": [{"delta": {"content": "Torchlight flickers "}}]},
+                        {"choices": [{"delta": {"content": "across the wet stone. "}}]},
+                        {"choices": [{"delta": {"content": "Footsteps echo nearby."}}]},
+                        {"choices": [{"delta": {}, "finish_reason": "stop"}]},
+                    ]
+                else:
+                    chunks = [
+                        {"choices": [{"delta": {"content": "First partial sentence. "}}]},
+                        *[
+                            {"choices": [{"delta": {"content": f"Extra chunk {i}. "}}]}
+                            for i in range(15)
+                        ],
+                        {"choices": [{"delta": {}, "finish_reason": "stop"}]},
+                    ]
+                for chunk in chunks:
+                    try:
+                        self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode("utf-8"))
+                        self.wfile.flush()
+                    except (BrokenPipeError, ConnectionResetError, OSError):
+                        return
+                    time.sleep(0.12)
+                try:
+                    self.wfile.write(b"data: [DONE]\n\n")
+                    self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    pass
+
+            def log_message(self, fmt, *args):
+                pass
+
+        mock_llm = ThreadingHTTPServer(("127.0.0.1", 0), MockSlowLLMHandler)
+        mock_port = mock_llm.server_address[1]
+        threading.Thread(target=mock_llm.serve_forever, daemon=True).start()
+        orig_llm_url = server.LLM_URL
+        server.LLM_URL = f"http://127.0.0.1:{mock_port}"
+        try:
+            # 1. Client 1 starts generation, reads initial SSE lines, and disconnects abruptly
+            conn1 = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+            conn1.request(
+                "POST",
+                f"/api/stories/{story_id}/generate",
+                body=json.dumps({"mode": "do", "text": "peer down the hall"}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            resp1 = conn1.getresponse()
+            self.assertEqual(resp1.status, 200)
+            # Read just the initial user_segment event, then drop socket mid-generation
+            first_bytes = b""
+            while b"\n\n" not in first_bytes:
+                chunk = resp1.read1(256)
+                if not chunk:
+                    break
+                first_bytes += chunk
+            conn1.close()
+
+            # Verify story reports generating=True and duplicate POST is rejected with 409
+            st_get, story_state = self._req("GET", f"/api/stories/{story_id}")
+            self.assertEqual(st_get, 200)
+            self.assertTrue(story_state["generating"])
+            with self.assertRaises(urllib.error.HTTPError) as cm_409:
+                self._req("POST", f"/api/stories/{story_id}/generate", {"mode": "do", "text": "dup"})
+            self.assertEqual(cm_409.exception.code, 409)
+            cm_409.exception.close()
+
+            # 2. Client 2 reattaches via GET /generate/stream and receives full output + done
+            req2 = urllib.request.Request(
+                f"http://127.0.0.1:{self.port}/api/stories/{story_id}/generate/stream",
+                method="GET",
+            )
+            with urllib.request.urlopen(req2, timeout=5) as resp2:
+                reattached_sse = resp2.read().decode("utf-8")
+
+            self.assertIn("event: reasoning", reattached_sse)
+            self.assertIn("Torchlight flickers ", reattached_sse)
+            self.assertIn("Footsteps echo nearby.", reattached_sse)
+            self.assertIn("event: done", reattached_sse)
+
+            _, finished_state = self._req("GET", f"/api/stories/{story_id}")
+            self.assertFalse(finished_state["generating"])
+            last_seg = finished_state["story"]["segments"][-1]
+            self.assertEqual(last_seg["kind"], "ai")
+            self.assertIn("Torchlight flickers across the wet stone. Footsteps echo nearby.", last_seg["text"])
+
+            # 3. Explicit /stop terminates active generation early and persists partial text
+            stop_test_mode = True
+            conn3 = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+            conn3.request(
+                "POST",
+                f"/api/stories/{story_id}/generate",
+                body=json.dumps({"mode": "do", "text": "listen closely"}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            resp3 = conn3.getresponse()
+            self.assertEqual(resp3.status, 200)
+            buf3 = b""
+            while b"First partial sentence." not in buf3:
+                part = resp3.read1(256)
+                if not part:
+                    break
+                buf3 += part
+            st_stop, stop_res = self._req("POST", f"/api/stories/{story_id}/stop", {})
+            self.assertEqual(st_stop, 200)
+            self.assertTrue(stop_res["stopped"])
+            rest3 = resp3.read().decode("utf-8", errors="replace")
+            conn3.close()
+            combined3 = buf3.decode("utf-8", errors="replace") + rest3
+            self.assertIn("event: done", combined3)
+            self.assertNotIn("Extra chunk 14.", combined3)
+
+            _, after_stop = self._req("GET", f"/api/stories/{story_id}")
+            self.assertFalse(after_stop["generating"])
+            self.assertIn("First partial sentence.", after_stop["story"]["segments"][-1]["text"])
+        finally:
+            server._generation_jobs.pop(story_id, None)
+            server.LLM_URL = orig_llm_url
+            mock_llm.shutdown()
+            mock_llm.server_close()
+
     def test_script_sandbox_blocks_host_escape(self):
         probes = [
             "this.constructor.constructor('return typeof process')()",

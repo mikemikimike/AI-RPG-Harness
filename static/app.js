@@ -13,6 +13,7 @@
     mode: "do",
     isGenerating: false,
     isMutating: false,
+    userStoppedGeneration: false,
     abortController: null,
     editingSegmentId: null,
     activeToolbarSegmentId: null,
@@ -2528,6 +2529,9 @@
     renderStoriesList();
     setActiveView("play");
     scrollFeedToBottom();
+    if (data.generating) {
+      attachToGenerationStream(id);
+    }
   }
 
   async function deleteStoryById(id) {
@@ -2628,7 +2632,86 @@
     }
   }
 
-  async function streamGenerate({ mode = null, text = "", retry = false, retryInstructions = "" } = {}) {
+  class StreamHttpError extends Error {
+    constructor(message, status) {
+      super(message);
+      this.status = status;
+    }
+  }
+
+  let reconnectWakeResolver = null;
+
+  function wakeReconnectWait() {
+    if (reconnectWakeResolver) {
+      const fn = reconnectWakeResolver;
+      reconnectWakeResolver = null;
+      fn();
+    }
+  }
+
+  function waitForReconnect(ms, signal) {
+    return new Promise((resolve, reject) => {
+      if (signal?.aborted) {
+        const err = new Error("Aborted");
+        err.name = "AbortError";
+        reject(err);
+        return;
+      }
+      let settled = false;
+      let timer = null;
+      const cleanup = () => {
+        if (timer) clearTimeout(timer);
+        if (signal) signal.removeEventListener("abort", onAbort);
+        if (reconnectWakeResolver === onWake) {
+          reconnectWakeResolver = null;
+        }
+      };
+      const onWake = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve();
+      };
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        const err = new Error("Aborted");
+        err.name = "AbortError";
+        reject(err);
+      };
+      reconnectWakeResolver = onWake;
+      if (signal) signal.addEventListener("abort", onAbort, { once: true });
+      timer = setTimeout(onWake, ms);
+    });
+  }
+
+  function requestStopGeneration(storyId) {
+    state.userStoppedGeneration = true;
+    state.abortController?.abort();
+    wakeReconnectWait();
+    if (storyId) {
+      api(`/api/stories/${encodeURIComponent(storyId)}/stop`, {
+        method: "POST",
+        body: "{}",
+      }).catch(() => {});
+    }
+  }
+
+  function attachToGenerationStream(storyId) {
+    if (!storyId || state.currentStory?.id !== storyId || state.isGenerating || state.isMutating) {
+      return;
+    }
+    streamGenerate({ attachOnly: true }).catch(() => {});
+  }
+
+  async function streamGenerate({
+    mode = null,
+    text = "",
+    retry = false,
+    retryInstructions = "",
+    attachOnly = false,
+  } = {}) {
     if (!state.currentStory || state.isGenerating || state.isMutating) return;
     const streamStoryId = state.currentStory.id;
     showError("");
@@ -2640,6 +2723,7 @@
     }
 
     const myController = new AbortController();
+    state.userStoppedGeneration = false;
     state.isGenerating = true;
     state.abortController = myController;
     updateControlsState();
@@ -2659,6 +2743,26 @@
     streamEl.appendChild(contentSpan);
 
     let streamAttached = false;
+    let receivedTokens = false;
+
+    const resetStreamDomForReplay = () => {
+      if (reasoningDetails) {
+        reasoningDetails.remove();
+        reasoningDetails = null;
+        reasoningPre = null;
+      }
+      if (streamEl.parentNode) streamEl.remove();
+      if (sepNode && sepNode.parentNode) sepNode.parentNode.removeChild(sepNode);
+      contentSpan.textContent = "";
+      streamAttached = false;
+      streamProseRun = null;
+      streamPrevSeg = null;
+      sepNode = null;
+      sepApplied = false;
+      isContinuingInline = false;
+      receivedTokens = false;
+    };
+
     const ensureStreamAttached = () => {
       if (!streamAttached) {
         els.storyFeed.querySelectorAll(".latest-ai-turn").forEach((node) => {
@@ -2685,6 +2789,10 @@
       }
     };
 
+    if (attachOnly) {
+      ensureStreamAttached();
+    }
+
     let userScrolledAway = false;
     let lastAutoScrollTop = els.storyFeed.scrollTop;
     const onFeedScroll = () => {
@@ -2707,33 +2815,13 @@
     };
 
     try {
-      const resp = await fetch(
-        `/api/stories/${encodeURIComponent(streamStoryId)}/generate`,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ mode, text, retry, retry_instructions: retryInstructions }),
-          signal: myController.signal,
-        }
-      );
-
-      if (!resp.ok) {
-        const errData = await resp.json().catch(() => ({}));
-        throw new Error(errData.error || `Generation failed (${resp.status})`);
-      }
-
-      if (mode && text.trim() && state.currentStory?.id === streamStoryId) {
-        els.playerInput.value = "";
-        els.playerInput.style.height = "";
-        updateModeUI();
-      }
-
-      const reader = resp.body.getReader();
-      const decoder = new TextDecoder();
-      let buffer = "";
-      let currentEvent = "message";
+      let useAttachEndpoint = Boolean(attachOnly);
+      let postSucceeded = Boolean(attachOnly);
+      let clearedComposer = false;
+      let receivedDone = false;
       let sseHadError = false;
-      let receivedTokens = false;
+      let attempt = 0;
+      const maxReconnectAttempts = 20;
 
       const handleEvent = (eventName, payloadStr) => {
         if (state.currentStory?.id !== streamStoryId) return;
@@ -2746,12 +2834,16 @@
         }
 
         if (eventName === "user_segment" && data.segment) {
-          state.currentStory.segments.push(data.segment);
+          if (!state.currentStory.segments.some((s) => s.id === data.segment.id)) {
+            state.currentStory.segments.push(data.segment);
+          }
+          resetStreamDomForReplay();
           renderStoryFeed();
           ensureStreamAttached();
           scrollStreamingFeed(contentSpan);
         } else if (eventName === "story_sync" && data.story) {
           state.currentStory = data.story;
+          resetStreamDomForReplay();
           renderStoryFeed();
           ensureStreamAttached();
           scrollStreamingFeed(contentSpan);
@@ -2794,52 +2886,149 @@
           sseHadError = true;
           showError(data.message || "LLM generation error");
         } else if (eventName === "done" && data.story) {
+          receivedDone = true;
           state.currentStory = data.story;
           populateSettingsPanel();
         }
       };
 
-      const processLine = (rawLine) => {
-        const line = rawLine.replace(/\r$/, "");
-        if (line === "") {
-          currentEvent = "message";
-        } else if (line.startsWith("event:")) {
-          currentEvent = line.slice(6).trim();
-        } else if (line.startsWith("data:")) {
-          handleEvent(currentEvent, line.slice(5).trim());
-        }
-      };
-
-      const drainBuffer = (flush = false) => {
-        let newlineIdx;
-        while ((newlineIdx = buffer.indexOf("\n")) !== -1) {
-          const line = buffer.slice(0, newlineIdx);
-          buffer = buffer.slice(newlineIdx + 1);
-          processLine(line);
-        }
-        if (flush && buffer.trim()) {
-          processLine(buffer);
-          buffer = "";
-        }
-      };
-
       while (true) {
-        if (state.currentStory?.id !== streamStoryId) {
-          reader.cancel().catch(() => {});
+        if (state.currentStory?.id !== streamStoryId || state.userStoppedGeneration) {
           break;
         }
-        const { value, done } = await reader.read();
-        if (done) {
-          buffer += decoder.decode();
-          drainBuffer(true);
+        let shouldReconnect = false;
+        try {
+          if (attempt > 0) {
+            resetStreamDomForReplay();
+          }
+          const url = useAttachEndpoint
+            ? `/api/stories/${encodeURIComponent(streamStoryId)}/generate/stream`
+            : `/api/stories/${encodeURIComponent(streamStoryId)}/generate`;
+          const fetchOpts = useAttachEndpoint
+            ? { method: "GET", signal: myController.signal }
+            : {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ mode, text, retry, retry_instructions: retryInstructions }),
+                signal: myController.signal,
+              };
+          const resp = await fetch(url, fetchOpts);
+
+          if (!resp.ok) {
+            const errData = await resp.json().catch(() => ({}));
+            throw new StreamHttpError(
+              errData.error || `Generation failed (${resp.status})`,
+              resp.status
+            );
+          }
+
+          postSucceeded = true;
+          useAttachEndpoint = true;
+
+          if (!clearedComposer && mode && text.trim() && state.currentStory?.id === streamStoryId) {
+            clearedComposer = true;
+            els.playerInput.value = "";
+            els.playerInput.style.height = "";
+            updateModeUI();
+          }
+
+          const reader = resp.body.getReader();
+          const decoder = new TextDecoder();
+          let buffer = "";
+          let currentEvent = "message";
+
+          const processLine = (rawLine) => {
+            const line = rawLine.replace(/\r$/, "");
+            if (line === "") {
+              currentEvent = "message";
+            } else if (line.startsWith("event:")) {
+              currentEvent = line.slice(6).trim();
+            } else if (line.startsWith("data:")) {
+              handleEvent(currentEvent, line.slice(5).trim());
+            }
+          };
+
+          const drainBuffer = (flush = false) => {
+            let newlineIdx;
+            while ((newlineIdx = buffer.indexOf("\n")) !== -1) {
+              const line = buffer.slice(0, newlineIdx);
+              buffer = buffer.slice(newlineIdx + 1);
+              processLine(line);
+            }
+            if (flush && buffer.trim()) {
+              processLine(buffer);
+              buffer = "";
+            }
+          };
+
+          while (true) {
+            if (state.currentStory?.id !== streamStoryId || state.userStoppedGeneration) {
+              reader.cancel().catch(() => {});
+              break;
+            }
+            const { value, done } = await reader.read();
+            if (done) {
+              buffer += decoder.decode();
+              drainBuffer(true);
+              break;
+            }
+            if (state.currentStory?.id !== streamStoryId || state.userStoppedGeneration) {
+              reader.cancel().catch(() => {});
+              break;
+            }
+            buffer += decoder.decode(value, { stream: true });
+            drainBuffer(false);
+          }
+
+          if (
+            !receivedDone &&
+            !sseHadError &&
+            !state.userStoppedGeneration &&
+            state.currentStory?.id === streamStoryId
+          ) {
+            shouldReconnect = true;
+          } else {
+            break;
+          }
+        } catch (err) {
+          if (err.name === "AbortError" || err instanceof StreamHttpError) {
+            throw err;
+          }
+          if (!state.userStoppedGeneration && state.currentStory?.id === streamStoryId) {
+            if (!postSucceeded) {
+              try {
+                const probe = await api(`/api/stories/${encodeURIComponent(streamStoryId)}`);
+                if (probe.generating) {
+                  postSucceeded = true;
+                  useAttachEndpoint = true;
+                  shouldReconnect = true;
+                } else {
+                  throw err;
+                }
+              } catch {
+                throw err;
+              }
+            } else {
+              shouldReconnect = true;
+            }
+          } else {
+            throw err;
+          }
+        }
+
+        if (!shouldReconnect || attempt >= maxReconnectAttempts) {
+          if (!receivedDone && !sseHadError && state.currentStory?.id === streamStoryId) {
+            const fresh = await api(`/api/stories/${encodeURIComponent(streamStoryId)}`);
+            if (state.currentStory?.id === streamStoryId && fresh.story) {
+              state.currentStory = fresh.story;
+              populateSettingsPanel();
+            }
+          }
           break;
         }
-        if (state.currentStory?.id !== streamStoryId) {
-          reader.cancel().catch(() => {});
-          break;
-        }
-        buffer += decoder.decode(value, { stream: true });
-        drainBuffer(false);
+        attempt += 1;
+        const backoffMs = Math.min(4000, Math.round(800 * Math.pow(1.5, attempt - 1)));
+        await waitForReconnect(backoffMs, myController.signal);
       }
 
       if (sseHadError && state.currentStory?.id === streamStoryId) {
@@ -2857,15 +3046,15 @@
       if (err.name !== "AbortError" && state.currentStory?.id === streamStoryId) {
         showError(err.message);
       }
-      // Reload latest persisted state (includes partial tokens if aborted mid-stream)
+      // Reload latest persisted state (includes partial tokens if user stopped mid-stream)
       if (state.currentStory?.id === streamStoryId) {
-        if (err.name === "AbortError") {
+        if (err.name === "AbortError" && state.userStoppedGeneration) {
           await new Promise((r) => setTimeout(r, 250));
         }
         try {
           let fresh = await api(`/api/stories/${encodeURIComponent(streamStoryId)}`);
           const partialText = contentSpan.textContent.trim();
-          if (err.name === "AbortError" && receivedTokens && partialText) {
+          if (err.name === "AbortError" && state.userStoppedGeneration && receivedTokens && partialText) {
             const lastText = fresh.story?.segments?.slice(-1)[0]?.text || "";
             if (!lastText.includes(partialText)) {
               await new Promise((r) => setTimeout(r, 350));
@@ -2883,6 +3072,7 @@
       els.storyFeed.removeEventListener("scroll", onFeedScroll);
       if (state.abortController === myController) {
         state.isGenerating = false;
+        state.userStoppedGeneration = false;
         state.abortController = null;
         updateControlsState();
       }
@@ -2913,7 +3103,7 @@
 
   async function handleSend() {
     if (state.isGenerating) {
-      state.abortController?.abort();
+      requestStopGeneration(state.currentStory?.id);
       return;
     }
     const text = els.playerInput.value.trim();
@@ -3202,6 +3392,7 @@
   let adventureSaveQueued = false;
 
   function abortActiveStream() {
+    wakeReconnectWait();
     if (state.abortController) {
       state.abortController.abort();
     }
@@ -4624,6 +4815,59 @@
         els.btnStartLlm.textContent = "Start LLM";
       }
     });
+
+    const handleReconnectOrResume = async () => {
+      wakeReconnectWait();
+      if (
+        document.visibilityState === "hidden" ||
+        state.activeView !== "play" ||
+        !state.currentStory ||
+        state.isGenerating ||
+        state.isMutating
+      ) {
+        return;
+      }
+      const targetId = state.currentStory.id;
+      try {
+        const data = await api(`/api/stories/${encodeURIComponent(targetId)}`);
+        if (state.currentStory?.id !== targetId || state.isGenerating || state.isMutating) {
+          return;
+        }
+        if (data.generating) {
+          if (data.story) {
+            state.currentStory = data.story;
+            renderStoryFeed();
+          }
+          attachToGenerationStream(targetId);
+          return;
+        }
+        if (data.story) {
+          const curSegs = state.currentStory.segments || [];
+          const nextSegs = data.story.segments || [];
+          const curLast = curSegs[curSegs.length - 1];
+          const nextLast = nextSegs[nextSegs.length - 1];
+          const changed =
+            curSegs.length !== nextSegs.length ||
+            curLast?.id !== nextLast?.id ||
+            curLast?.text !== nextLast?.text;
+          if (changed) {
+            state.currentStory = data.story;
+            populateSettingsPanel();
+            renderStoryFeed();
+            scrollFeedToBottom();
+            refreshStoriesList();
+          }
+        }
+      } catch {
+        // ignore transient offline probes on wake
+      }
+    };
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "visible") {
+        handleReconnectOrResume();
+      }
+    });
+    window.addEventListener("online", handleReconnectOrResume);
   }
 
   async function init() {

@@ -347,6 +347,70 @@ _maintenance_lock = threading.Lock()
 _maintenance_inflight: set[str] = set()
 MAX_JSON_BODY_BYTES = 10 * 1024 * 1024
 
+_GENERATION_JOB_TTL_SECONDS = 120.0
+
+
+class _GenerationJob:
+    """In-memory event buffer for a single background story generation."""
+
+    def __init__(self, story_id: str) -> None:
+        self.id = uuid.uuid4().hex[:12]
+        self.story_id = story_id
+        self.cond = threading.Condition()
+        self.events: list[tuple[str, dict[str, Any]]] = []
+        self.done = False
+        self.cancel_event = threading.Event()
+        self.created_at = time.time()
+        self.finished_at: float | None = None
+
+    def emit(self, event_name: str, payload: dict[str, Any]) -> None:
+        with self.cond:
+            self.events.append((event_name, payload))
+            self.cond.notify_all()
+
+    def finish(self) -> None:
+        with self.cond:
+            if not self.done:
+                self.done = True
+                self.finished_at = time.time()
+            self.cond.notify_all()
+
+
+_generation_jobs_lock = threading.Lock()
+_generation_jobs: dict[str, _GenerationJob] = {}
+
+
+def _prune_generation_jobs_locked(now: float) -> None:
+    expired = [
+        sid
+        for sid, job in _generation_jobs.items()
+        if job.done and job.finished_at is not None and (now - job.finished_at) >= _GENERATION_JOB_TTL_SECONDS
+    ]
+    for sid in expired:
+        _generation_jobs.pop(sid, None)
+
+
+def _get_generation_job(story_id: str, include_recent_finished: bool = False) -> _GenerationJob | None:
+    now = time.time()
+    with _generation_jobs_lock:
+        _prune_generation_jobs_locked(now)
+        job = _generation_jobs.get(story_id)
+        if job is None:
+            return None
+        if not job.done:
+            return job
+        if (
+            include_recent_finished
+            and job.finished_at is not None
+            and (now - job.finished_at) < _GENERATION_JOB_TTL_SECONDS
+        ):
+            return job
+        return None
+
+
+def _is_story_generating(story_id: str) -> bool:
+    return _get_generation_job(story_id, include_recent_finished=False) is not None
+
 
 def get_story_lock(story_id: str) -> threading.Lock:
     with _story_locks_guard:
@@ -879,6 +943,47 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
         self.wfile.write(msg)
         self.wfile.flush()
 
+    def _stream_job_sse(self, job: _GenerationJob, after_index: int = 0) -> None:
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "close")
+        self.end_headers()
+
+        idx = max(0, int(after_index))
+        while True:
+            batch: list[tuple[str, dict[str, Any]]] = []
+            send_keepalive = False
+            with job.cond:
+                if idx < len(job.events):
+                    batch = list(job.events[idx:])
+                    idx += len(batch)
+                elif job.done:
+                    return
+                else:
+                    job.cond.wait(timeout=15.0)
+                    if idx < len(job.events):
+                        batch = list(job.events[idx:])
+                        idx += len(batch)
+                    elif job.done:
+                        return
+                    else:
+                        send_keepalive = True
+
+            if send_keepalive:
+                try:
+                    self.wfile.write(b": keepalive\n\n")
+                    self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    return
+                continue
+
+            for ev_name, ev_data in batch:
+                try:
+                    self._send_sse_event(ev_name, ev_data)
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    return
+
     def do_GET(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
@@ -967,6 +1072,23 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                     return
                 self._send_json(200, {"cards": export_story_cards_aidungeon(story)})
                 return
+            if len(rest) == 3 and rest[1] == "generate" and rest[2] == "stream":
+                story_id = rest[0]
+                job = _get_generation_job(story_id, include_recent_finished=True)
+                if job is not None:
+                    self._stream_job_sse(job, after_index=0)
+                    return
+                story = load_story(story_id)
+                if story is None:
+                    self._send_error_json(404, "Story not found")
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self._send_sse_event("done", {"segment": None, "reasoning": "", "story": story.to_dict()})
+                return
             if len(rest) != 1:
                 self._send_error_json(404, "Story not found")
                 return
@@ -974,7 +1096,7 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
             if story is None:
                 self._send_error_json(404, "Story not found")
                 return
-            self._send_json(200, {"story": story.to_dict()})
+            self._send_json(200, {"story": story.to_dict(), "generating": _is_story_generating(story.id)})
             return
 
         if not path.startswith("/api/"):
@@ -1243,6 +1365,12 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                 return
             if action == "generate":
                 self._handle_generate_stream(story_id, body)
+                return
+            if action == "stop":
+                job = _get_generation_job(story_id, include_recent_finished=False)
+                if job is not None:
+                    job.cancel_event.set()
+                self._send_json(200, {"stopped": job is not None})
                 return
             if action == "summarize":
                 self._handle_summarize(story_id)
@@ -1743,6 +1871,10 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
         self._send_json(200, {"erased": erased, "story": story.to_dict()})
 
     def _handle_generate_stream(self, story_id: str, body: dict[str, Any]) -> None:
+        if _is_story_generating(story_id):
+            self._send_error_json(409, "Generation already in progress for this story")
+            return
+
         mode = body.get("mode")
         raw_text = str(body.get("text") or "")
         retry = bool(body.get("retry", False))
@@ -1808,6 +1940,8 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
 
             context_stopped = False
             used_memory_ids: set[str] = set()
+            messages: list[dict[str, str]] = []
+            settings = story.settings
             if not input_stopped:
                 max_ctx = get_effective_max_context()
                 plan = build_context_plan(
@@ -1841,24 +1975,65 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                 }
                 save_story(story)
 
-        # Switch to SSE response
-        self.send_response(200)
-        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
-        self.send_header("Cache-Control", "no-cache")
-        self.send_header("Connection", "close")
-        self.end_headers()
-
         if input_stopped or context_stopped:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "close")
+            self.end_headers()
             if user_seg is not None:
                 self._send_sse_event("user_segment", {"segment": user_seg.__dict__})
             self._send_sse_event("done", {"segment": None, "reasoning": "", "story": story.to_dict()})
             return
 
+        job = _GenerationJob(story_id)
         if user_seg is not None:
-            self._send_sse_event("user_segment", {"segment": user_seg.__dict__})
+            job.emit("user_segment", {"segment": user_seg.__dict__})
         elif retry:
-            self._send_sse_event("story_sync", {"story": story.to_dict()})
+            job.emit("story_sync", {"story": story.to_dict()})
 
+        with _generation_jobs_lock:
+            _prune_generation_jobs_locked(time.time())
+            existing = _generation_jobs.get(story_id)
+            if existing is not None and not existing.done:
+                self._send_error_json(409, "Generation already in progress for this story")
+                return
+            _generation_jobs[story_id] = job
+
+        t = threading.Thread(
+            target=_run_generation_job,
+            kwargs={
+                "job": job,
+                "story": story,
+                "messages": messages,
+                "settings": settings,
+                "user_seg": user_seg,
+                "retry": retry,
+                "guide_text": guide_text,
+                "prior_variants": prior_variants,
+                "used_memory_ids": used_memory_ids,
+            },
+            daemon=True,
+        )
+        t.start()
+        self._stream_job_sse(job, after_index=0)
+
+
+def _run_generation_job(
+    *,
+    job: _GenerationJob,
+    story: Story,
+    messages: list[dict[str, str]],
+    settings: StorySettings,
+    user_seg: Segment | None,
+    retry: bool,
+    guide_text: str,
+    prior_variants: list[str],
+    used_memory_ids: set[str],
+) -> None:
+    """Execute one LLM generation in the background, decoupled from client socket lifetime."""
+    story_id = job.story_id
+    try:
         cfg = _active_endpoint()
         active_url = str(cfg.get("llm_url") or LLM_URL).rstrip("/")
         api_key = str(cfg.get("api_key") or "")
@@ -1896,7 +2071,7 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
         collected_tokens: list[str] = []
         collected_reasoning: list[str] = []
         finish_reason: str | None = None
-        client_disconnected = False
+        cancelled = False
 
         def _flush_continue_prefix() -> None:
             nonlocal prefix_flushed, collected_tokens, pre_removed_sentences
@@ -1914,14 +2089,14 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
             else:
                 out_tok = raw_prefix
             if out_tok:
-                self._send_sse_event("token", {"token": out_tok})
+                job.emit("token", {"token": out_tok})
 
         def _stream_llm_turn(
             turn_payload: dict[str, Any],
             *,
             max_content_tokens: int | None = None,
         ) -> tuple[bool, str | None, bool]:
-            """Stream one /chat/completions turn, returning (ok, finish_reason, client_disconnected)."""
+            """Stream one /chat/completions turn, returning (ok, finish_reason, cancelled)."""
             conn: http.client.HTTPConnection | None = None
             turn_finish_reason: str | None = None
             content_tokens_seen = 0
@@ -1941,14 +2116,18 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                 resp = conn.getresponse()
                 if resp.status != 200:
                     err_body = resp.read().decode("utf-8", errors="replace")
-                    self._send_sse_event(
+                    job.emit(
                         "error",
                         {"message": f"LLM returned HTTP {resp.status}: {err_body[:300]}"},
                     )
                     return False, None, False
 
                 while True:
+                    if job.cancel_event.is_set():
+                        return False, turn_finish_reason, True
                     raw_line = resp.readline()
+                    if job.cancel_event.is_set():
+                        return False, turn_finish_reason, True
                     if not raw_line:
                         break
                     line = raw_line.decode("utf-8", errors="replace").strip()
@@ -1972,7 +2151,7 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                     r_tok = delta.get("reasoning_content") or delta.get("reasoning")
                     if r_tok:
                         collected_reasoning.append(r_tok)
-                        self._send_sse_event("reasoning", {"token": r_tok})
+                        job.emit("reasoning", {"token": r_tok})
 
                     tok = delta.get("content")
                     if tok:
@@ -1981,7 +2160,7 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                             if len("".join(collected_tokens)) >= 100:
                                 _flush_continue_prefix()
                         else:
-                            self._send_sse_event("token", {"token": tok})
+                            job.emit("token", {"token": tok})
                         if max_content_tokens is not None and max_content_tokens > 0:
                             content_tokens_seen += 1 if len(tok) <= 16 else max(1, (len(tok) + 3) // 4)
                             if content_tokens_seen >= max_content_tokens:
@@ -1989,18 +2168,13 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                                 break
 
                 return True, turn_finish_reason, False
-            except (BrokenPipeError, ConnectionResetError):
-                return False, turn_finish_reason, True
             except Exception as e:
-                try:
-                    self._send_sse_event(
-                        "error",
-                        {
-                            "message": f"Could not reach LLM endpoint at {active_url}: {e}."
-                        },
-                    )
-                except Exception:
-                    pass
+                if job.cancel_event.is_set():
+                    return False, turn_finish_reason, True
+                job.emit(
+                    "error",
+                    {"message": f"Could not reach LLM endpoint at {active_url}: {e}."},
+                )
                 return False, None, False
             finally:
                 if conn is not None:
@@ -2037,11 +2211,11 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                 reasoning_budget_tokens=settings.thinking_max_tokens,
                 exact_max_tokens=True,
             )
-            ok, finish_reason, client_disconnected = _stream_llm_turn(
+            ok, finish_reason, cancelled = _stream_llm_turn(
                 payload,
                 max_content_tokens=settings.max_tokens,
             )
-            if not ok and not client_disconnected:
+            if not ok and not cancelled:
                 return
         else:
             payload = _build_chat_payload(
@@ -2058,11 +2232,11 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                 enable_thinking=False,
                 reasoning_effort="off",
             )
-            ok, finish_reason, client_disconnected = _stream_llm_turn(payload)
-            if not ok and not client_disconnected:
+            ok, finish_reason, cancelled = _stream_llm_turn(payload)
+            if not ok and not cancelled:
                 return
 
-        if not client_disconnected and not prefix_flushed and collected_tokens:
+        if not cancelled and not prefix_flushed and collected_tokens:
             _flush_continue_prefix()
 
         full_text = "".join(collected_tokens).strip()
@@ -2070,7 +2244,7 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
             full_text = trim_incomplete_sentence(full_text)
         removed_sentences: list[str] = list(pre_removed_sentences)
         ai_seg: Segment | None = None
-        if not client_disconnected:
+        if not cancelled:
             with get_story_lock(story_id):
                 latest = load_story(story_id)
                 if latest is not None:
@@ -2110,27 +2284,32 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
             with get_story_lock(story_id):
                 latest = load_story(story_id)
                 if latest is not None:
+                    if user_seg is None:
+                        push_undo_snapshot(latest)
+                    variants = (prior_variants + [full_text]) if prior_variants else [full_text]
                     ai_seg = Segment(
                         id=uuid.uuid4().hex[:10],
                         kind="ai",
                         text=full_text,
+                        variants=variants,
+                        variant_idx=len(variants) - 1,
                     )
                     latest.segments.append(ai_seg)
                     save_story(latest)
                     story = latest
 
-        if not client_disconnected:
-            try:
-                self._send_sse_event(
-                    "done",
-                    {
-                        "segment": ai_seg.__dict__ if ai_seg else None,
-                        "reasoning": "".join(collected_reasoning).strip(),
-                        "story": story.to_dict(),
-                    },
-                )
-            except (BrokenPipeError, ConnectionResetError):
-                pass
+        job.emit(
+            "done",
+            {
+                "segment": ai_seg.__dict__ if ai_seg else None,
+                "reasoning": "".join(collected_reasoning).strip(),
+                "story": story.to_dict(),
+            },
+        )
+    except Exception as e:
+        job.emit("error", {"message": f"Generation error: {e}"})
+    finally:
+        job.finish()
 
 
 def _call_llm_oneshot(system_prompt: str, user_prompt: str, max_tokens: int = 200) -> str:
