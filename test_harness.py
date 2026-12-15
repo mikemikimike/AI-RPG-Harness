@@ -2489,5 +2489,154 @@ class TestServerAPI(unittest.TestCase):
         self.assertIn("1/2 triggered", card_sec["label"])
 
 
+        import stat
+
+        # 8. Batch 1 low-effort fixes verification
+        # (a) remove_repeated_leading_sentences preserves \n\n paragraph breaks
+        cleaned, stripped = harness.remove_repeated_leading_sentences(
+            "He steps inside. Cold rain hits the stone.\n\nA shadow moves near the altar.",
+            ["He steps inside."],
+        )
+        self.assertEqual(stripped, ["He steps inside."])
+        self.assertEqual(cleaned, "Cold rain hits the stone.\n\nA shadow moves near the altar.")
+
+        # (b) erase_to_here no-op preserves redo_stack and undo_stack
+        op_story = harness.Story(
+            id="erase_noop",
+            title="Erase Noop",
+            segments=[harness.Segment(id="open1", kind="opening", text="The gate opens.")],
+            undo_stack=[[{"id": "u0", "kind": "opening", "text": "Earlier", "variants": [], "variant_idx": 0, "created_at": 1.0}]],
+            redo_stack=[[{"id": "r0", "kind": "story", "text": "Future", "variants": [], "variant_idx": 0, "created_at": 2.0}]],
+        )
+        self.assertEqual(harness.erase_to_here(op_story, "open1"), 0)
+        self.assertEqual(harness.erase_to_here(op_story, "missing"), 0)
+        self.assertEqual(len(op_story.undo_stack), 1)
+        self.assertEqual(len(op_story.redo_stack), 1)
+
+        # (c) import_story_cards_aidungeon allows empty keys when pinned or CC, export includes id
+        card_story = harness.Story(id="card_imp", title="Cards")
+        imp_res = harness.import_story_cards_aidungeon(
+            card_story,
+            [
+                {"title": "World Rule", "keys": "", "value": "Magic costs blood.", "isPinned": True},
+                {"title": "Knight Class", "keys": "", "value": "Starts with iron sword.", "useForCharacterCreation": True},
+                {"title": "Broken", "keys": "", "value": "Should be skipped."},
+            ],
+        )
+        self.assertEqual(imp_res["imported"], 2)
+        self.assertEqual(imp_res["skipped"], 1)
+        exported = harness.export_story_cards_aidungeon(card_story)
+        self.assertEqual(len(exported), 2)
+        self.assertTrue(all("id" in c and c["id"] for c in exported))
+
+        # (d) save_default_settings preserves unknown top-level keys and uses 0600 permissions
+        harness._write_settings_doc({"custom_flag": "keep-me", "endpoint": {"llm_url": "http://127.0.0.1:8080"}})
+        harness.save_default_settings(harness.StorySettings(temperature=0.77))
+        raw_doc = harness._read_settings_doc()
+        self.assertEqual(raw_doc.get("custom_flag"), "keep-me")
+        self.assertEqual(raw_doc.get("temperature"), 0.77)
+        self.assertEqual(stat.S_IMODE(harness._settings_file().stat().st_mode), 0o600)
+
+        # (e) save_endpoint_config caps saved presets at 20
+        for i in range(22):
+            harness.save_endpoint_config({
+                "llm_url": "http://127.0.0.1:8080",
+                "save_preset_name": f"Preset {i}",
+            })
+        loaded_ep = harness.load_endpoint_config()
+        self.assertEqual(len(loaded_ep["presets"]), 20)
+        self.assertEqual(loaded_ep["presets"][-1]["name"], "Preset 21")
+
+        # (f) ensure_scenarios_dir seeds starters even if SCENARIOS_DIR already exists, without re-seeding deleted ones
+        for p in list(harness.SCENARIOS_DIR.glob("*")):
+            p.unlink()
+        # Directory already exists (e.g. created by an import), no .seeded marker yet
+        harness.save_scenario(harness.Scenario(id="imported_first", name="Imported", opening="Hello"))
+        harness.ensure_scenarios_dir()
+        self.assertTrue((harness.SCENARIOS_DIR / ".seeded").exists())
+        self.assertIsNotNone(harness.load_scenario("tavern"))
+        (harness.SCENARIOS_DIR / "tavern.json").unlink()
+        harness.ensure_scenarios_dir()
+        self.assertIsNone(harness.load_scenario("tavern"))
+
+        # (g) build_context_plan whitespace-only segment, budget-exhausted instructions, sections, mem.uses
+        ws_story = harness.Story(
+            id="ws_ctx",
+            title="Whitespace & Sections",
+            ai_instructions="Custom GM rules.",
+            segments=[harness.Segment(id="ws1", kind="story", text="   \n\t  ")],
+            script_state={"memory": {"frontMemory": "Stay dramatic."}},
+        )
+        ws_plan = harness.build_context_plan(
+            ws_story,
+            guide_text="Reveal the traitor.",
+            retry_instructions="Make it shorter.",
+        )
+        self.assertNotIn("Custom GM rules.", ws_plan["messages"][-1]["content"])
+        sec_keys = {s["key"] for s in ws_plan["sections"]}
+        self.assertTrue({"front_memory", "guide_text", "retry_instructions"}.issubset(sec_keys))
+
+        tiny_story = harness.Story(
+            id="tiny_ctx",
+            title="Budget Exhausted",
+            ai_instructions="Custom GM rules.",
+            authors_note="Important note " * 40,
+            settings=harness.StorySettings(context_length=1024, max_tokens=900),
+            script_state={"memory": {"frontMemory": "Front " * 30}},
+        )
+        tiny_plan = harness.build_context_plan(tiny_story)
+        self.assertNotIn(harness.DEFAULT_AI_INSTRUCTIONS, tiny_plan["messages"][0]["content"])
+
+        mem_story = harness.Story(
+            id="mem_stop",
+            title="Mem Stop",
+            settings=harness.StorySettings(memory_bank_enabled=True),
+            memories=[harness.MemoryItem(id="m1", text="Found the silver key in the cellar.", uses=0)],
+            segments=[harness.Segment(id="seg_m", kind="do", text="You inspect the cellar door.")],
+            builtin_script={"enabled": True, "context": "stop = true; text;"},
+        )
+        harness.build_chat_messages(mem_story, apply_context_scripts=False)
+        self.assertEqual(mem_story.memories[0].uses, 0)
+        stop_plan = harness.build_context_plan(mem_story, apply_context_scripts=True, bump_memory_uses=True)
+        self.assertTrue(stop_plan["script_stop"])
+        self.assertEqual(mem_story.memories[0].uses, 0)
+
+        # (h) _serve_static blocks sibling prefix traversal and omits charset=utf-8 on binary MIME types
+        fake_root = Path(self.tmp.name)
+        fake_static = fake_root / "static"
+        fake_static.mkdir(exist_ok=True)
+        (fake_static / "pixel.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+        (fake_static / "ok.js").write_text("console.log(1);", encoding="utf-8")
+        sibling_dir = fake_root / "static_secret"
+        sibling_dir.mkdir(exist_ok=True)
+        (sibling_dir / "leak.txt").write_text("SECRET", encoding="utf-8")
+
+        orig_static_dir = server.STATIC_DIR
+        server.STATIC_DIR = fake_static
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=3)
+            try:
+                conn.request("GET", "/../static_secret/leak.txt")
+                r_trav = conn.getresponse()
+                r_trav.read()
+                self.assertEqual(r_trav.status, 404)
+
+                conn.request("GET", "/pixel.png")
+                r_png = conn.getresponse()
+                r_png.read()
+                self.assertEqual(r_png.status, 200)
+                self.assertEqual(r_png.getheader("Content-Type"), "image/png")
+
+                conn.request("GET", "/ok.js")
+                r_js = conn.getresponse()
+                r_js.read()
+                self.assertEqual(r_js.status, 200)
+                self.assertIn("charset=utf-8", r_js.getheader("Content-Type") or "")
+            finally:
+                conn.close()
+        finally:
+            server.STATIC_DIR = orig_static_dir
+
+
 if __name__ == "__main__":
     unittest.main()

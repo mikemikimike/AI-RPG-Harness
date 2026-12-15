@@ -734,14 +734,22 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
             rel_path = "index.html"
         rel_path = rel_path.lstrip("/")
         target = (STATIC_DIR / rel_path).resolve()
-        if not str(target).startswith(str(STATIC_DIR.resolve())) or not target.is_file():
+        if not target.is_relative_to(STATIC_DIR.resolve()) or not target.is_file():
             self.send_error(HTTPStatus.NOT_FOUND, "Not found")
             return
 
         content = target.read_bytes()
         mime, _ = mimetypes.guess_type(str(target))
+        mime = mime or "application/octet-stream"
+        is_text = mime.startswith("text/") or mime in (
+            "application/javascript",
+            "application/json",
+            "image/svg+xml",
+            "application/xml",
+        )
+        content_type = f"{mime}; charset=utf-8" if is_text else mime
         self.send_response(HTTPStatus.OK)
-        self.send_header("Content-Type", f"{mime or 'application/octet-stream'}; charset=utf-8")
+        self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(content)))
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
@@ -1680,18 +1688,23 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                 save_story(story)
 
             context_stopped = False
+            used_memory_ids: set[str] = set()
             if not input_stopped:
                 max_ctx = get_effective_max_context()
                 plan = build_context_plan(
                     story,
                     apply_context_scripts=True,
-                    bump_memory_uses=True,
+                    bump_memory_uses=False,
                     guide_text=guide_text,
                     retry_instructions=retry_instructions,
                     previous_draft=previous_draft,
                     max_context_limit=max_ctx,
                 )
                 context_stopped = bool(plan.get("script_stop"))
+                if not context_stopped:
+                    used_memory_ids = {
+                        m["id"] for m in plan.get("used_memories", []) if isinstance(m, dict) and m.get("id")
+                    }
                 messages = plan["messages"]
                 settings = story.settings
                 story.last_generation_context = {
@@ -1981,6 +1994,10 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                             variant_idx=len(variants) - 1,
                         )
                         latest.segments.append(ai_seg)
+                        if used_memory_ids:
+                            for mem in latest.memories:
+                                if mem.id in used_memory_ids:
+                                    mem.uses += 1
                     save_story(latest)
                     story = latest
             if story.settings.auto_summarize or story.settings.memory_bank_enabled:

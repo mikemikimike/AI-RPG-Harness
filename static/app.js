@@ -533,6 +533,17 @@
       pinTxt.textContent = "Pinned (always active in context)";
       pinLabel.append(pinCb, pinTxt);
 
+      const descInput = document.createElement("textarea");
+      descInput.rows = 2;
+      descInput.placeholder = showCcFields
+        ? "Notes / Description (shown to players during Character Creation; AI doesn't see this)"
+        : "Notes / Description (player/script notes; AI doesn't see this)";
+      descInput.value = card.description || "";
+      descInput.oninput = () => {
+        card.description = descInput.value;
+        if (onInput) onInput();
+      };
+
       box.append(row, keysInput, entryInput, pinLabel);
       if (allowAiGenerate && state.currentStory) {
         const genRow = document.createElement("div");
@@ -565,6 +576,7 @@
             );
             if ((card.entry || "").trim() && !(card.description || "").trim()) {
               card.description = card.entry.trim();
+              descInput.value = card.description;
             }
             card.entry = res.entry || "";
             entryInput.value = card.entry;
@@ -583,16 +595,6 @@
         genRow.appendChild(genBtn);
         box.appendChild(genRow);
       }
-      const descInput = document.createElement("textarea");
-      descInput.rows = 2;
-      descInput.placeholder = showCcFields
-        ? "Notes / Description (shown to players during Character Creation; AI doesn't see this)"
-        : "Notes / Description (player/script notes; AI doesn't see this)";
-      descInput.value = card.description || "";
-      descInput.oninput = () => {
-        card.description = descInput.value;
-        if (onInput) onInput();
-      };
       box.append(descInput);
 
       if (showCcFields) {
@@ -1068,7 +1070,9 @@
       const empty = document.createElement("div");
       empty.className = "empty-state";
       empty.textContent = worldDesc
-        ? "Generating your opening scene, or type below to start..."
+        ? (state.llmReady || state.isGenerating
+            ? "Generating your opening scene, or type below to start..."
+            : "Connect an LLM or type below to start your adventure...")
         : "Your story is a blank page. Use Story mode to set the scene, or Do / Say to jump right in.";
       feed.appendChild(empty);
       renderSegmentActionBar();
@@ -1972,6 +1976,7 @@
         row.className = "cc-gender-row";
 
         const currentGender = ps.answers["character.gender"] || "";
+        const presetBtns = [];
         for (const preset of ["Male", "Female"]) {
           const btn = document.createElement("button");
           btn.type = "button";
@@ -1981,6 +1986,7 @@
             ps.answers["character.gender"] = preset;
             renderPlaySetupModal();
           };
+          presetBtns.push({ preset, btn });
           row.appendChild(btn);
         }
         const customInp = document.createElement("input");
@@ -1990,6 +1996,10 @@
         customInp.value = currentGender !== "Male" && currentGender !== "Female" ? currentGender : "";
         customInp.oninput = () => {
           ps.answers["character.gender"] = customInp.value;
+          const trimmed = customInp.value.trim();
+          presetBtns.forEach(({ preset, btn }) => {
+            btn.classList.toggle("active", trimmed === preset);
+          });
         };
         row.appendChild(customInp);
         field.append(lbl, row);
@@ -2009,9 +2019,9 @@
         const grid = document.createElement("div");
         grid.className = "cc-cards-grid";
 
-        const selectedInCat = ps.ccByCategory[step.category] || null;
         const renderGrid = () => {
           grid.innerHTML = "";
+          const selectedInCat = ps.ccByCategory[step.category] || null;
           const q = (ps.ccSearch || "").trim().toLowerCase();
           const list = step.cards.filter((c) => {
             if (!q) return true;
@@ -2047,7 +2057,7 @@
                 ps.ccByCategory[step.category] = card.id;
               }
               ps.selectedCardIds = new Set(Object.values(ps.ccByCategory).filter(Boolean));
-              renderPlaySetupModal();
+              renderGrid();
             };
             grid.appendChild(btn);
           }
@@ -2228,6 +2238,15 @@
     els.playSetupModal.classList.remove("hidden");
   }
 
+  function resetTransientStoryUI() {
+    els.retryChangesBar.classList.add("hidden");
+    els.retryChangesInput.value = "";
+    els.storyCardsSearch.value = "";
+    els.storyCardsTypeFilter.value = "all";
+    state.activeToolbarSegmentId = null;
+    renderSegmentActionBar();
+  }
+
   async function startStoryFromScenario(
     scenarioId,
     {
@@ -2261,6 +2280,7 @@
     }
     state.currentStory = data.story;
     state.editingSegmentId = null;
+    resetTransientStoryUI();
 
     populateSettingsPanel();
     renderStoryFeed();
@@ -2437,8 +2457,12 @@
     }
   }
 
+  let contextViewerSeq = 0;
+
   async function openContextViewer(view = "next") {
     if (!state.currentStory) return;
+    const seq = ++contextViewerSeq;
+    const targetId = state.currentStory.id;
     els.contextModal.classList.remove("hidden");
     const lastSnap = state.currentStory.last_generation_context;
     const useLast = view === "last" && Boolean(lastSnap);
@@ -2455,11 +2479,25 @@
     els.contextSectionsList.innerHTML = "";
     try {
       const data = await api(
-        `/api/stories/${encodeURIComponent(state.currentStory.id)}/context`
+        `/api/stories/${encodeURIComponent(targetId)}/context`
       );
+      if (
+        seq !== contextViewerSeq ||
+        state.currentStory?.id !== targetId ||
+        els.contextModal.classList.contains("hidden")
+      ) {
+        return;
+      }
       const modeLabel = data.exact_tokens ? "exact Gemma tokens" : "estimated tokens";
       renderContextBreakdown(data, modeLabel);
     } catch (err) {
+      if (
+        seq !== contextViewerSeq ||
+        state.currentStory?.id !== targetId ||
+        els.contextModal.classList.contains("hidden")
+      ) {
+        return;
+      }
       els.contextTotalSummary.textContent = err.message;
     }
   }
@@ -2477,6 +2515,7 @@
     const data = await api(`/api/stories/${encodeURIComponent(id)}`);
     state.currentStory = data.story;
     state.editingSegmentId = null;
+    resetTransientStoryUI();
     populateSettingsPanel();
     renderStoryFeed();
     renderStoriesList();
@@ -2568,6 +2607,7 @@
       if (state.currentStory?.id !== targetId) return;
       state.currentStory = data.story;
       els.playerInput.value = "";
+      els.playerInput.style.height = "";
       updateModeUI();
       populateSettingsPanel();
       renderStoryFeed();
@@ -2677,6 +2717,7 @@
 
       if (mode && text.trim() && state.currentStory?.id === streamStoryId) {
         els.playerInput.value = "";
+        els.playerInput.style.height = "";
         updateModeUI();
       }
 
@@ -3378,7 +3419,11 @@
     }
   }
 
+  let llmPollInFlight = false;
+
   async function pollLlmStatus() {
+    if (llmPollInFlight) return;
+    llmPollInFlight = true;
     try {
       const info = await api("/api/llm/status");
       applyLlmStatusUI(info);
@@ -3388,6 +3433,8 @@
         el.classList.add("offline");
         el.title = "Server Offline";
       });
+    } finally {
+      llmPollInFlight = false;
     }
   }
 
@@ -3524,6 +3571,15 @@
         }
         return;
       }
+      const hasOpenModal = [
+        els.scenarioModal,
+        els.contextModal,
+        els.playSetupModal,
+        els.scriptEditorModal,
+        els.importModal,
+        els.endpointModal,
+      ].some((m) => m && !m.classList.contains("hidden"));
+      if (state.activeView !== "play" || hasOpenModal) return;
       if (e.altKey && e.key === "1") {
         e.preventDefault();
         setMode("do");
@@ -3614,18 +3670,22 @@
     els.storyTitle.addEventListener("change", async () => {
       if (!state.currentStory) return;
       const targetId = state.currentStory.id;
-      const data = await api(
-        `/api/stories/${encodeURIComponent(targetId)}`,
-        {
-          method: "PATCH",
-          body: JSON.stringify({ title: els.storyTitle.value }),
+      try {
+        const data = await api(
+          `/api/stories/${encodeURIComponent(targetId)}`,
+          {
+            method: "PATCH",
+            body: JSON.stringify({ title: els.storyTitle.value }),
+          }
+        );
+        if (state.currentStory?.id === targetId) {
+          state.currentStory = data.story;
+          els.storyDetailsTitle.value = data.story.title || els.storyTitle.value;
         }
-      );
-      if (state.currentStory?.id === targetId) {
-        state.currentStory = data.story;
-        els.storyDetailsTitle.value = data.story.title || els.storyTitle.value;
+        refreshStoriesList();
+      } catch (err) {
+        showError(err.message);
       }
-      refreshStoriesList();
     });
 
     els.btnHome.addEventListener("click", () => {
@@ -3696,7 +3756,14 @@
     els.storyCardsSearch.addEventListener("input", renderStoryCardsList);
     els.storyCardsTypeFilter.addEventListener("change", renderStoryCardsList);
 
-    els.btnClosePlaySetup.addEventListener("click", () => els.playSetupModal.classList.add("hidden"));
+    const closePlaySetupModal = () => {
+      els.playSetupModal.classList.add("hidden");
+      state.playSetup = null;
+    };
+    els.btnClosePlaySetup.addEventListener("click", closePlaySetupModal);
+    els.playSetupModal.addEventListener("click", (e) => {
+      if (e.target === els.playSetupModal) closePlaySetupModal();
+    });
     els.btnSetupInnerSelf?.addEventListener("click", () => {
       if (!state.playSetup) return;
       state.playSetup.enableInnerSelf = !state.playSetup.enableInnerSelf;
@@ -3707,7 +3774,7 @@
       state.playSetup.enableAutoCards = !state.playSetup.enableAutoCards;
       syncPlaySetupScriptPills(state.playSetup);
     });
-    els.btnCancelPlaySetup.addEventListener("click", () => els.playSetupModal.classList.add("hidden"));
+    els.btnCancelPlaySetup.addEventListener("click", closePlaySetupModal);
     els.btnBackPlaySetup.addEventListener("click", () => {
       const ps = state.playSetup;
       if (!ps) return;
@@ -3894,6 +3961,7 @@
       const scriptId = els.storyAttachScriptSelect.value;
       if (!scriptId) return;
       if (!Array.isArray(state.currentStory.attached_scripts)) state.currentStory.attached_scripts = [];
+      if (state.currentStory.attached_scripts.some((x) => x.script_id === scriptId)) return;
       if (state.currentStory.attached_scripts.length >= 10) return;
       state.currentStory.attached_scripts.push({ script_id: scriptId, enabled: true });
       renderStoryScriptsPanel();
@@ -3903,6 +3971,7 @@
     els.btnAttachScenarioScript.addEventListener("click", () => {
       const scriptId = els.scenarioAttachScriptSelect.value;
       if (!scriptId) return;
+      if (state.editingScenarioAttachedScripts.some((x) => x.script_id === scriptId)) return;
       if (state.editingScenarioAttachedScripts.length >= 10) return;
       state.editingScenarioAttachedScripts.push({ script_id: scriptId, enabled: true });
       renderScenarioScriptsPanel();
@@ -3931,6 +4000,9 @@
 
     els.btnCloseScriptEditor.addEventListener("click", () => els.scriptEditorModal.classList.add("hidden"));
     els.btnCancelScriptEditor.addEventListener("click", () => els.scriptEditorModal.classList.add("hidden"));
+    els.scriptEditorModal.addEventListener("click", (e) => {
+      if (e.target === els.scriptEditorModal) els.scriptEditorModal.classList.add("hidden");
+    });
 
     els.btnRunScriptTest.addEventListener("click", async () => {
       if (!state.scriptEditor) return;
@@ -4020,6 +4092,9 @@
     }
 
     els.btnCloseImport.addEventListener("click", () => els.importModal.classList.add("hidden"));
+    els.importModal.addEventListener("click", (e) => {
+      if (e.target === els.importModal) els.importModal.classList.add("hidden");
+    });
     els.importFileInput.addEventListener("change", async (e) => {
       const file = e.target.files?.[0];
       if (!file) {
@@ -4105,16 +4180,18 @@
     });
 
     els.btnAutoSummarize.addEventListener("click", async () => {
-      if (!state.currentStory) return;
+      if (!state.currentStory || state.isGenerating) return;
+      const targetId = state.currentStory.id;
       els.btnAutoSummarize.disabled = true;
       const oldText = els.btnAutoSummarize.textContent;
       els.btnAutoSummarize.textContent = "Summarizing...";
       showError("");
       try {
         const data = await api(
-          `/api/stories/${encodeURIComponent(state.currentStory.id)}/summarize`,
+          `/api/stories/${encodeURIComponent(targetId)}/summarize`,
           { method: "POST", body: "{}" }
         );
+        if (state.currentStory?.id !== targetId) return;
         state.currentStory = data.story;
         els.storySummaryInput.value = data.story_summary || "";
       } catch (err) {

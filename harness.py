@@ -311,7 +311,7 @@ def get_scenario_lock(scenario_id: str) -> threading.RLock:
         return lock
 
 
-def _atomic_write_text(path: Path, text: str) -> None:
+def _atomic_write_text(path: Path, text: str, mode: int | None = None) -> None:
     """Atomically write UTF-8 text via a unique temp file in the target directory."""
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_name: str | None = None
@@ -327,6 +327,8 @@ def _atomic_write_text(path: Path, text: str) -> None:
             tmp_name = tf.name
             tf.write(text)
             tf.flush()
+        if mode is not None:
+            os.chmod(tmp_name, mode)
         os.replace(tmp_name, path)
     except Exception:
         if tmp_name:
@@ -355,7 +357,7 @@ def _read_settings_doc() -> dict[str, Any]:
 
 def _write_settings_doc(doc: dict[str, Any]) -> None:
     with _SETTINGS_LOCK:
-        _atomic_write_text(_settings_file(), json.dumps(doc, indent=2))
+        _atomic_write_text(_settings_file(), json.dumps(doc, indent=2), mode=0o600)
 
 
 def load_default_settings() -> StorySettings:
@@ -365,14 +367,11 @@ def load_default_settings() -> StorySettings:
 
 
 def save_default_settings(settings: StorySettings) -> StorySettings:
-    """Persist user default AI settings atomically to settings.json (preserving endpoint config)."""
+    """Persist user default AI settings atomically to settings.json (preserving other keys)."""
     with _SETTINGS_LOCK:
         doc = _read_settings_doc()
-        endpoint = doc.get("endpoint")
-        new_doc = asdict(settings)
-        if isinstance(endpoint, dict):
-            new_doc["endpoint"] = endpoint
-        _write_settings_doc(new_doc)
+        doc.update(asdict(settings))
+        _write_settings_doc(doc)
         return settings
 
 
@@ -565,6 +564,7 @@ def save_endpoint_config(cfg: dict[str, Any]) -> dict[str, Any]:
                 presets = [entry if p["id"] == existing["id"] else p for p in presets]
             else:
                 presets.append(entry)
+                presets = presets[-20:]
 
         saved = {
             "llm_url": url,
@@ -1173,18 +1173,21 @@ def remove_repeated_leading_sentences(
 
     removed: list[str] = []
     if recent_norm:
-        sentences = re.split(sent_split_re, text)
-        if len(sentences) > 1:
+        splits = list(re.finditer(sent_split_re, text))
+        if splits:
+            starts = [0] + [m.end() for m in splits]
+            ends = [m.start() for m in splits] + [len(text)]
             idx = 0
-            while idx < len(sentences) - 1:
-                norm = re.sub(r"\W+", " ", sentences[idx]).strip().lower()
+            while idx < len(starts) - 1:
+                sent = text[starts[idx]:ends[idx]]
+                norm = re.sub(r"\W+", " ", sent).strip().lower()
                 if norm and norm in recent_norm:
-                    removed.append(sentences[idx])
+                    removed.append(sent)
                     idx += 1
                 else:
                     break
             if removed:
-                text = " ".join(sentences[idx:]).strip()
+                text = text[starts[idx]:].lstrip()
 
     stripped, overlap_removed = _strip_suffix_prefix_overlap(text, recent_texts[-1])
     if overlap_removed:
@@ -1381,6 +1384,7 @@ def erase_to_here(story: Story, seg_id: str) -> int:
 def export_story_cards_aidungeon(story: Story) -> list[dict[str, Any]]:
     return [
         {
+            "id": c.id,
             "keys": c.keys,
             "value": c.entry,
             "type": c.card_type,
@@ -1395,7 +1399,7 @@ def export_story_cards_aidungeon(story: Story) -> list[dict[str, Any]]:
 
 def import_story_cards_aidungeon(story: Story, raw_cards: list[Any]) -> dict[str, int]:
     """Replace story's Story Cards with an imported array, deduplicating exact (keys, value)."""
-    seen: set[tuple[str, str]] = set()
+    seen: set[tuple[str, ...]] = set()
     imported: list[StoryCard] = []
     skipped = 0
     duplicates = 0
@@ -1405,10 +1409,16 @@ def import_story_cards_aidungeon(story: Story, raw_cards: list[Any]) -> dict[str
             continue
         keys = str(item.get("keys") or "").strip()
         val = str(item.get("value") if item.get("value") is not None else (item.get("entry") or "")).strip()
-        if not keys or not val:
+        is_pinned = bool(item.get("isPinned") if item.get("isPinned") is not None else item.get("is_pinned"))
+        use_cc = bool(
+            item.get("useForCharacterCreation")
+            if item.get("useForCharacterCreation") is not None
+            else item.get("use_for_character_creation")
+        )
+        if not val or (not keys and not (is_pinned or use_cc)):
             skipped += 1
             continue
-        sig = (keys, val)
+        sig: tuple[str, ...] = (keys, val) if keys else ("", val, str(item.get("title") or "").strip())
         if sig in seen:
             duplicates += 1
             continue
@@ -1681,6 +1691,7 @@ def build_context_plan(
 
     # Memory Bank retrieval
     used_memories: list[dict[str, Any]] = []
+    used_mem_pairs: list[tuple[MemoryItem, dict[str, Any]]] = []
     stored_memories: list[dict[str, Any]] = []
     dropped_memories = 0
     mem_toks = 0
@@ -1693,8 +1704,7 @@ def build_context_plan(
             if mem_toks + t <= mem_budget:
                 mem_toks += t
                 entry["used"] = True
-                if bump_memory_uses:
-                    mem.uses += 1
+                used_mem_pairs.append((mem, entry))
                 used_memories.append(entry)
             else:
                 dropped_memories += 1
@@ -1751,7 +1761,7 @@ def build_context_plan(
         system_parts.append(f"## Plot Essentials\n{used_plot}")
 
     messages: list[dict[str, str]] = [
-        {"role": "system", "content": "\n\n".join(system_parts) or DEFAULT_AI_INSTRUCTIONS}
+        {"role": "system", "content": "\n\n".join(system_parts)}
     ]
 
     pending_user_blocks: list[str] = []
@@ -1829,7 +1839,7 @@ def build_context_plan(
             ),
         })
     elif messages[-1]["role"] != "user":
-        if not story.segments:
+        if not any(s.text.strip() for s in kept_segments):
             prompt_msg = (
                 "Write a vivid opening scene for this adventure introducing the protagonist and setting based on Plot Essentials and World Info."
             )
@@ -1944,6 +1954,11 @@ def build_context_plan(
                 else:
                     messages[-1]["content"] = modified_body
 
+    if bump_memory_uses and not script_stop and used_mem_pairs:
+        for mem, entry in used_mem_pairs:
+            mem.uses += 1
+            entry["uses"] = mem.uses
+
     history_parts: list[str] = []
     for seg in kept_segments:
         stxt = seg.text.strip()
@@ -1996,6 +2011,21 @@ def build_context_plan(
                 "label": "Author's Note",
                 "text": used_authors,
             },
+            *(
+                [{"key": "front_memory", "label": "Front Memory", "text": raw_front}]
+                if raw_front
+                else []
+            ),
+            *(
+                [{"key": "guide_text", "label": "Guide Steering", "text": guide_text.strip()}]
+                if guide_text.strip()
+                else []
+            ),
+            *(
+                [{"key": "retry_instructions", "label": "Retry Instructions", "text": retry_instructions.strip()}]
+                if retry_instructions.strip()
+                else []
+            ),
         ],
         "triggered_cards": [asdict(c) for c in triggered_cards],
         "used_memories": used_memories,
@@ -2018,7 +2048,7 @@ def build_chat_messages(
     return build_context_plan(
         story,
         apply_context_scripts=apply_context_scripts,
-        bump_memory_uses=apply_context_scripts,
+        bump_memory_uses=False,
         guide_text=guide_text,
         retry_instructions=retry_instructions,
         previous_draft=previous_draft,
@@ -2202,15 +2232,18 @@ def list_scripts() -> list[dict[str, Any]]:
 
 
 def ensure_scenarios_dir() -> None:
-    if not SCENARIOS_DIR.exists():
-        SCENARIOS_DIR.mkdir(parents=True, exist_ok=True)
+    SCENARIOS_DIR.mkdir(parents=True, exist_ok=True)
+    marker = SCENARIOS_DIR / ".seeded"
+    if not marker.exists():
         for item in STARTER_SCENARIOS:
-            sc = Scenario(
-                id=item["id"],
-                name=item["name"],
-                opening=item["opening"],
-            )
-            save_scenario(sc)
+            if not _scenario_path(item["id"]).exists():
+                sc = Scenario(
+                    id=item["id"],
+                    name=item["name"],
+                    opening=item["opening"],
+                )
+                save_scenario(sc)
+        marker.write_text("1\n", encoding="utf-8")
 
 
 def _scenario_path(scenario_id: str) -> Path:

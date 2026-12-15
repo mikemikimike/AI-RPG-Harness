@@ -174,7 +174,7 @@
 
 ### Backend, Importer & Core Engine
 
-- [ ] **Static file path traversal prefix-check bypass**
+- [x] **Static file path traversal prefix-check bypass**
   - **Location:** `server.py:663-670`
   - **Issue:** `str(target).startswith(str(STATIC_DIR.resolve()))` lacks a trailing separator (matches sibling directories starting with `static`, e.g., `static_backup/`).
   - **Fix:** Use `target.is_relative_to(STATIC_DIR.resolve())`.
@@ -204,27 +204,27 @@
   - **Issue:** Each `/api/scenarios/import-url` call spawns Firefox with no concurrency limit; a 75s `SIGKILL` kills only `node`, skipping `browser.close()` and leaking Firefox processes.
   - **Fix:** Add an import semaphore, run `node` in a new process group and kill the group on timeout, and add an overall wall-clock budget inside `aidungeon_importer.mjs`.
 
-- [ ] **Plaintext API keys saved in `settings.json` with default umask permissions**
+- [x] **Plaintext API keys saved in `settings.json` with default umask permissions**
   - **Locations:** `harness.py:271-276, 354-414`
   - **Issue:** Active and preset `api_key` values are written with default permissions (typically `0644`).
   - **Fix:** Set `0600` permissions on `settings.json` and its temp file.
 
-- [ ] **`remove_repeated_leading_sentences` destroys `\n\n` paragraph breaks**
+- [x] **`remove_repeated_leading_sentences` destroys `\n\n` paragraph breaks**
   - **Location:** `harness.py:977, 998`
   - **Issue:** Rejoining remaining sentences with `" ".join(sentences[idx:])` collapses all subsequent paragraph breaks into single spaces whenever any leading sentence is stripped.
   - **Fix:** Track character offsets of matched leading sentences and slice `text[cut_offset:].lstrip()`.
 
-- [ ] **`erase_to_here` wipes `redo_stack` on no-op**
+- [x] **`erase_to_here` wipes `redo_stack` on no-op**
   - **Location:** `harness.py:1165-1177`
   - **Issue:** `push_undo_snapshot(story)` runs before checking `if erased <= 0:`, clearing `redo_stack` and potentially evicting the oldest undo entry on a no-op.
   - **Fix:** Compute `erased` and return `0` before pushing an undo snapshot.
 
-- [ ] **`import_story_cards_aidungeon` drops pinned / character-creation cards with empty `keys`**
+- [x] **`import_story_cards_aidungeon` drops pinned / character-creation cards with empty `keys`**
   - **Location:** `harness.py:1180-1209`
   - **Issue:** Rejects cards without `keys` even when `isPinned` or `useForCharacterCreation` is true; `export_story_cards_aidungeon` also omits `id`.
   - **Fix:** Allow empty `keys` when `isPinned` or `useForCharacterCreation` is true.
 
-- [ ] **`build_context_plan` whitespace-only segment & budget-exhausted instruction fallbacks**
+- [x] **`build_context_plan` whitespace-only segment & budget-exhausted instruction fallbacks**
   - **Location:** `harness.py:1513, 1590-1616`
   - **Issue:** Whitespace-only segments cause `anchor_tail` to be extracted from the system prompt (`messages[-1]`); exhausting `ai_instructions` budget falls back to injecting `DEFAULT_AI_INSTRUCTIONS`.
   - **Fix:** Check `any(s.text.strip() for s in kept_segments)` before building an anchor, and only fall back to `DEFAULT_AI_INSTRUCTIONS` when `raw_instructions` is empty.
@@ -241,17 +241,17 @@
 
 ### Frontend UI, UX & Features
 
-- [ ] **Topbar `#story-title` and Settings `#story-details-title` desync**
+- [x] **Topbar `#story-title` and Settings `#story-details-title` desync**
   - **Locations:** `static/app.js:3227-3238, 3832`
   - **Issue:** Renaming via `#story-title` never updates `els.storyDetailsTitle.value`, so the next `persistAdventureSettings()` reverts the title to the old value. Also lacks `try/catch`.
   - **Fix:** Sync `els.storyDetailsTitle.value = data.story.title || ""` and wrap in `try/catch`.
 
-- [ ] **Async race conditions in `btnAutoSummarize` and `openContextViewer`**
+- [x] **Async race conditions in `btnAutoSummarize` and `openContextViewer`**
   - **Locations:** `static/app.js:2394-2419, 3715-3734`
   - **Issue:** Switching stories while Auto-Summarize runs overwrites the new story; rapidly toggling `Next Turn` / `Last Generation` in Context Viewer lets slower responses overwrite the active tab.
   - **Fix:** Guard `btnAutoSummarize` by `targetId` (and disable during generation) and add a monotonic request token to `openContextViewer`.
 
-- [ ] **Duplicate script attachments allowed & Story Card AI Generate leaves `descInput` stale**
+- [x] **Duplicate script attachments allowed & Story Card AI Generate leaves `descInput` stale**
   - **Locations:** `static/app.js:556-584, 3488-3504`
   - **Issue:** `btnAttachStoryScript` and `btnAttachScenarioScript` allow attaching the same `script_id` up to 10 times; `genBtn.onclick` moves `card.entry` to `card.description` without updating `descInput.value`.
   - **Fix:** Prevent duplicate `script_id` attachment and update `descInput.value = card.description`.
@@ -261,7 +261,7 @@
   - **Issue:** `btnRunScriptTest` and `btnSaveScriptEditor` lack error handling and disabled states; `story_builtin` mutates `state.currentStory` before PATCH succeeds; testing a `scenario_builtin` script sends `state.currentStory?.story_cards` instead of `state.editingScenarioCards`.
   - **Fix:** Add `try/catch` + button loading states, apply state after PATCH succeeds, and pass `state.editingScenarioCards` for `scenario_builtin` tests.
 
-- [ ] **Fixed `max-height: 62vh` / `68vh` on modal bodies clips footers on short viewports**
+- [x] **Fixed `max-height: 62vh` / `68vh` on modal bodies clips footers on short viewports**
   - **Locations:** `static/style.css:1004, 1572-1579, 1846-1853`
   - **Issue:** `.play-setup-body` and `.script-editor-body` use `max-height: 62vh`/`68vh` instead of `flex: 1; min-height: 0;`, clipping `.play-setup-footer` when headers wrap or mobile keyboards open.
   - **Fix:** Replace fixed `max-height` with `flex: 1; min-height: 0; overflow-y: auto;` and use `dvh` for `.modal-card`.
@@ -276,7 +276,7 @@
   - **Issue:** Save Scenario, Save & Play, Confirm Import, Export Cards, Clear Logs, Delete Card/Story/Scenario, Quickstart, and Name Change handlers lack loading disable states and/or `try/catch`.
   - **Fix:** Disable trigger buttons during in-flight requests and wrap async handlers in `try/catch` reporting errors to the UI.
 
-- [ ] **Stale UI state across story switches, composer sends, and `Alt+1..4` shortcuts**
+- [x] **Stale UI state across story switches, composer sends, and `Alt+1..4` shortcuts**
   - **Locations:** `static/app.js:2216-2226, 2427-2437, 2493, 2588, 3132-3159`
   - **Issue:** `playerInput.style.height` isn't reset after sending; `retryChangesBar`, `storyCardsSearch`, and `activeToolbarSegmentId` persist across story switches; `Alt+1..4` fires on Home/inside modals and steals focus to the hidden composer.
   - **Fix:** Reset `playerInput.style.height = ""` and transient UI state on clear/switch, and guard `Alt+1..4` to Play view with no open modals.
@@ -292,12 +292,12 @@
 
 ### Backend, Core Engine & Scripts
 
-- [ ] **Context Viewer `sections` omits `Front Memory`, `guide_text`, and `retry_instructions`** (`harness.py:1694-1735`)
-- [ ] **`ensure_scenarios_dir` skips seeding `STARTER_SCENARIOS` if `SCENARIOS_DIR` was already created (e.g. by an import)** (`harness.py:1936-1945`)
-- [ ] **`save_endpoint_config` allows a 21st preset that is silently dropped on next load** (`harness.py:311, 388-403`)
+- [x] **Context Viewer `sections` omits `Front Memory`, `guide_text`, and `retry_instructions`** (`harness.py:1694-1735`)
+- [x] **`ensure_scenarios_dir` skips seeding `STARTER_SCENARIOS` if `SCENARIOS_DIR` was already created (e.g. by an import)** (`harness.py:1936-1945`)
+- [x] **`save_endpoint_config` allows a 21st preset that is silently dropped on next load** (`harness.py:311, 388-403`)
 - [ ] **`_trim_to_token_budget` cuts mid-word and `estimate_tokens` underestimates non-ASCII/CJK** (`harness.py:816-829`)
-- [ ] **`build_chat_messages` increments `mem.uses` even if context script stops generation or LLM fails** (`harness.py:1757`)
-- [ ] **`save_default_settings` drops unknown top-level keys in `settings.json`** (`harness.py:285-293`)
+- [x] **`build_chat_messages` increments `mem.uses` even if context script stops generation or LLM fails** (`harness.py:1757`)
+- [x] **`save_default_settings` drops unknown top-level keys in `settings.json`** (`harness.py:285-293`)
 - [ ] **`start.sh` `cmd_stop` doesn't wait for exit (racing `--bg` restart), uses loose `awk` process matching, and `cmd_status` hardcodes `127.0.0.1`; `server.py` ignores `SIGTERM`** (`start.sh:36, 49-70, 103-110`; `server.py:2020-2026`)
 - [ ] **`aidungeon_importer.mjs` entrypoint check breaks on spaces/symlinks (`import.meta.url`) and uses loose `.includes("api.aidungeon.com/graphql")` URL matching** (`aidungeon_importer.mjs:72, 127, 269`)
 - [ ] **`_story_locks` grows unboundedly; `_serve_static` appends `charset=utf-8` to binary MIME types; `"".join(collected_tokens)` is `O(N^2)` per token; VM timeouts (`5.5s`) leave `0.5s` headroom under `6.0s` subprocess timeout** (`server.py:252-262, 675, 1217-1225, 1758-1762`; `script_runner.py:218-220, 304`)
@@ -305,18 +305,18 @@
 ### Frontend UI & UX
 
 - [ ] **Dead/orphaned CSS, HTML, and JS from removed UI** (`style.css:307-312, 341-409, 982, 1046-1048, 1079-1132, 1462-1465, 1643-1667, 2060-2079, 2519-2549`; `index.html:40, 43, 306-313`; `app.js:1543-1627` `!isHome` branch)
-- [ ] **Home card Delete buttons miss red hover color because `.ghost-btn.del:hover` is scoped to dead `.scenario-card-actions`** (`style.css:1130-1132`)
-- [ ] **Inconsistent modal backdrop click-to-close (`playSetupModal`, `scriptEditorModal`, `importModal` lack it) and missing compact `<=720px` padding on `.script-editor-body` / `.play-setup-footer`** (`app.js:3306, 3527, 3631`; `style.css:2672-2676`)
-- [ ] **Character Creator setup modal: typing custom gender doesn't clear preset `.active` highlight; clicking category options steals focus from search input** (`app.js:1930-2009`)
-- [ ] **Character Creator empty-state says `"Generating your opening scene..."` even when `llmReady` is `false`** (`app.js:1041-1043, 2229-2231`)
-- [ ] **Overlapping `pollLlmStatus()` intervals if server responds slowly** (`app.js:3058-3069, 4082`)
+- [x] **Home card Delete buttons miss red hover color because `.ghost-btn.del:hover` is scoped to dead `.scenario-card-actions`** (`style.css:1130-1132`)
+- [x] **Inconsistent modal backdrop click-to-close (`playSetupModal`, `scriptEditorModal`, `importModal` lack it) and missing compact `<=720px` padding on `.script-editor-body` / `.play-setup-footer`** (`app.js:3306, 3527, 3631`; `style.css:2672-2676`)
+- [x] **Character Creator setup modal: typing custom gender doesn't clear preset `.active` highlight; clicking category options steals focus from search input** (`app.js:1930-2009`)
+- [x] **Character Creator empty-state says `"Generating your opening scene..."` even when `llmReady` is `false`** (`app.js:1041-1043, 2229-2231`)
+- [x] **Overlapping `pollLlmStatus()` intervals if server responds slowly** (`app.js:3058-3069, 4082`)
 - [ ] **Minor UX polish: silent 10-script cap / empty script dropdown feedback, blank Home grids during initial load, blocking `window.prompt()` for Character Name, and 12 `<button>` tags missing `type="button"`** (`app.js:989-992, 3493, 3501`; `index.html:20, 34, 37, 46, 49, 78-84, 199, 559, 736, 754, 798, 856, 902`)
 
 ### Documentation (`README.md`)
 
-- [ ] **Document new security hardening under `Security & Trust Model`** (`README.md:275-278`): mention same-origin CSRF protection, SSRF/redirect hardening (blocking link-local/cloud metadata URLs and scoping saved API keys to their origin), and `128 MB` / `8 MB` I/O caps on the Node.js script runner (while keeping the `vm` trust warning).
-- [ ] **Document `Escape` key shortcut in `How to Play`** (`README.md:164-179`): note that `Escape` closes open modals, the Settings drawer, the Retry-with-changes bar, and inline editing.
-- [ ] **Fix per-message action wording** (`README.md:43, 179`): update *"Hover over a message on desktop"* to reflect clicking/tapping a message to open the action bar.
+- [x] **Document new security hardening under `Security & Trust Model`** (`README.md:275-278`): mention same-origin CSRF protection, SSRF/redirect hardening (blocking link-local/cloud metadata URLs and scoping saved API keys to their origin), and `128 MB` / `8 MB` I/O caps on the Node.js script runner (while keeping the `vm` trust warning).
+- [x] **Document `Escape` key shortcut in `How to Play`** (`README.md:164-179`): note that `Escape` closes open modals, the Settings drawer, the Retry-with-changes bar, and inline editing.
+- [x] **Fix per-message action wording** (`README.md:43, 179`): update *"Hover over a message on desktop"* to reflect clicking/tapping a message to open the action bar.
 
 ---
 

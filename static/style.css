@@ -1024,6 +1024,7 @@ button:disabled {
   width: 100%;
   max-width: 920px;
   max-height: 88vh;
+  max-height: 88dvh;
   background: var(--bg-elev);
   border: 1px solid var(--border);
   border-radius: 14px;
@@ -1149,7 +1150,9 @@ button:disabled {
   font-size: 0.82rem;
 }
 
-.scenario-card-actions .ghost-btn.del:hover {
+.scenario-card-actions .ghost-btn.del:hover,
+.home-card-actions .ghost-btn.del:hover,
+.ghost-btn.del:hover {
   color: var(--danger);
 }
 
@@ -1603,7 +1606,8 @@ button:disabled {
   flex-direction: column;
   gap: 12px;
   overflow-y: auto;
-  max-height: 62vh;
+  flex: 1;
+  min-height: 0;
 }
 
 .play-setup-footer {
@@ -1877,7 +1881,8 @@ button:disabled {
   flex-direction: column;
   gap: 10px;
   overflow-y: auto;
-  max-height: 68vh;
+  flex: 1;
+  min-height: 0;
 }
 
 .script-meta-fields {
@@ -2878,6 +2883,8 @@ button:disabled {
 
   .scenario-form-pane,
   .play-setup-body,
+  .play-setup-footer,
+  .script-editor-body,
   .context-sections-list {
     padding: 12px 14px;
   }

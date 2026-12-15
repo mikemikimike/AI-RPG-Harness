@@ -40,7 +40,7 @@ AI RPG Harness gives you a clean, distraction-free dark-mode home for interactiv
 - **Total Turn Control:** **Undo**, **Redo**, **Continue**, **Erase**, **Retry**, and **Retry with changes** (tell the AI exactly what to tweak in its last reply).
 - **Queue Multiple Beats:** Use **`+ Add`** to stack actions or dialogue without triggering the AI yet, then press **Continue** or **Send** when you're ready.
 - **Swipe Between Retries:** Swipe sideways on mobile (or use `‹` / `›` on desktop) to flip between different versions of the latest AI response.
-- **Edit Any Turn:** Hover over a message on desktop—or tap it on mobile—to **Edit**, **Delete**, **Erase to Here**, **Change Name** (in Third Person mode), or **View Context**.
+- **Edit Any Turn:** Click or tap any message to **Edit**, **Delete**, **Erase to Here**, **Change Name** (in Third Person mode), or **View Context**.
 
 ### 🗺️ Scenarios, Choices & Characters
 - **Ready Out of the Box:** Comes with two starter worlds (*The Rusty Lantern* and *Orbital Relay 9*) in a clean **Adventures / Scenarios** home hub.
@@ -176,7 +176,8 @@ Click the mode pill at the bottom-left (or use keyboard shortcuts) to choose how
 
 ### 4. Edit, Retry & Customize
 - **Quick bar:** Use **↻ Retry**, **✏️ Retry with changes**, **▶ Continue**, and **⌫ Erase** above the input box, plus **↶ Undo** and **↷ Redo** in the top bar.
-- **Per-message actions:** Hover on desktop or tap on mobile to **Edit**, **Delete**, **Erase to Here**, **Change Name**, or **View Context**.
+- **Per-message actions:** Click or tap any message to **Edit**, **Delete**, **Erase to Here**, **Change Name**, or **View Context**.
+- **Quick dismiss (`Escape`):** Press `Escape` anytime to close open modals, the Settings drawer, the **Retry with changes** bar, inline segment editing, or the selected message action bar.
 - **⚙ Settings (auto-saved):**
   - **Adventure tab:** Manage **Plot** (*AI Instructions*, *Story Summary* + *Auto-Summarize*, *Plot Essentials*, *Author's Note*, *Third Person*), **Cards**, **Scripts** (built-in, reusable, and community scripts + console log), and **Details** (title, description, tags, and **`.zip` backup**).
   - **AI Settings tab:** Tune **Context Length** (slider + number input), **Response Length**, **Temperature**, **Top P / Top K**, penalties, **Auto Summarization**, **Memory Bank**, **Raw Model Output**, **Follow latest text**, and model-aware **Thinking / Reasoning** controls. Changes save immediately and carry over as defaults for future adventures.
@@ -199,11 +200,11 @@ Click the mode pill at the bottom-left (or use keyboard shortcuts) to choose how
 
 `build_context_plan()` in `harness.py` assembles prompts using a Required vs. Dynamic token budget (default context length: `16,384` tokens, clamped to the active model's detected limit):
 
-1. **Required Context (capped at 70% of effective context limit):** Allocated in priority order—`Front Memory` and `Last Action` are never truncated, followed by `Author's Note` → `Plot Essentials` → `AI Instructions` → `Story Summary`.
+1. **Required Context (capped at 70% of prompt budget after reserving response `max_tokens` and overhead):** `Front Memory`, `Last Action`, and active `Guide` / `Retry` instructions are never truncated, followed in priority order by `Author's Note` → `Plot Essentials` → `World Description` → `AI Instructions` → `Story Summary`.
 2. **Dynamic Context (remaining budget):**
    - **Story Cards (~25%):** Pinned cards first, then keyword-matched cards scanned across recent segments and ranked by recency and hit count.
    - **Memory Bank (~25%, when enabled):** Ranked against the last 3 segments via TF-IDF cosine similarity.
-   - **Story History (~50%, or ~75% without Memory Bank):** Packed newest-first while always retaining the latest segment.
+   - **Story History (~50%, or ~75% without Memory Bank, plus any unused Story Card / Memory Bank budget):** Packed newest-first while always retaining the latest segment.
 3. **Background Memory Maintenance (`_run_memory_maintenance`):**
    - **Memory Bank:** Once `>= 12` unsummarized segments accumulate, compresses the oldest 6-segment window into a 1–3 sentence memory via a one-shot LLM call.
    - **Auto Summarization:** Updates the rolling 3–5 sentence Story Summary every 15 segments, preserving manual edits.
@@ -231,6 +232,7 @@ Click the mode pill at the bottom-left (or use keyboard shortcuts) to choose how
 | `LLM_PORT` | `8080` | Port checked by `start.sh status` when using default `LLM_URL` |
 | `LLAMA_SERVE_SCRIPT` | *(optional)* | Path to a local bash script launched by the Web UI's `Start LLM` button |
 | `TAILSCALE` | `0` | Set to `1` / `true` to bind your Tailscale IPv4 address automatically |
+| `APP_AUTH_TOKEN` | *(optional)* | Bearer token required on state-changing `/api/*` requests when set |
 
 </details>
 
@@ -273,8 +275,10 @@ python3 -m unittest -v test_harness.py
 ```
 
 ### Security & Trust Model
-- No authentication or TLS is built into `server.py`; bind only to `127.0.0.1` or a private overlay network such as Tailscale.
-- Node.js's `vm` module isolates script state for convenience, not as a hardened security boundary against untrusted JavaScript. Only run scripts from sources you trust.
+- There is no built-in TLS or user login UI; set `APP_AUTH_TOKEN` to require a Bearer token on state-changing `/api/*` requests, and bind only to `127.0.0.1` or a private overlay network such as Tailscale.
+- State-changing API routes enforce same-origin CSRF checks (`Origin`/`Host` and `Sec-Fetch-Site`), `Content-Type: application/json`, and a `10 MB` JSON request body limit. LLM endpoint URLs are restricted to `http://` / `https://` while blocking link-local/cloud metadata addresses and scoping saved API keys to their URL origin.
+- `settings.json` (which stores endpoint API keys) is written with `0600` file permissions.
+- Node.js's `vm` module runs with `--permission` (when supported), a `128 MB` memory limit, and `8 MB` I/O caps for convenience, not as a hardened security boundary against untrusted JavaScript. Only run scripts from sources you trust.
 
 ---
 
