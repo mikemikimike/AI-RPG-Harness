@@ -26,6 +26,7 @@
     scriptEditor: null,
     activeView: "home",
     homeTab: "adventures",
+    homeSearch: "",
   };
 
   const els = {
@@ -61,6 +62,8 @@
     homePaneScenarios: document.getElementById("home-pane-scenarios"),
     homeAdventuresGrid: document.getElementById("home-adventures-grid"),
     homeScenariosGrid: document.getElementById("home-scenarios-grid"),
+    homeSearchInput: document.getElementById("home-search-input"),
+    btnHomeSearchClear: document.getElementById("btn-home-search-clear"),
     btnHomeCreateScenario: document.getElementById("btn-home-create-scenario"),
     btnHomeImportScenario: document.getElementById("btn-home-import-scenario"),
 
@@ -1291,6 +1294,11 @@
     });
     els.homePaneAdventures.classList.toggle("hidden", state.homeTab !== "adventures");
     els.homePaneScenarios.classList.toggle("hidden", state.homeTab !== "scenarios");
+    if (els.homeSearchInput) {
+      const label = state.homeTab === "scenarios" ? "Search scenarios..." : "Search adventures...";
+      els.homeSearchInput.placeholder = label;
+      els.homeSearchInput.setAttribute("aria-label", label.replace("...", ""));
+    }
   }
 
   function setActiveView(view) {
@@ -1312,6 +1320,29 @@
     }
   }
 
+  function matchesHomeSearch(parts, query) {
+    const terms = String(query || "")
+      .trim()
+      .toLowerCase()
+      .split(/\s+/)
+      .filter(Boolean);
+    if (terms.length === 0) return true;
+    const haystack = parts.filter(Boolean).join(" ").toLowerCase();
+    return terms.every((term) => haystack.includes(term));
+  }
+
+  function setHomeSearch(value) {
+    state.homeSearch = String(value || "");
+    if (els.homeSearchInput && els.homeSearchInput.value !== state.homeSearch) {
+      els.homeSearchInput.value = state.homeSearch;
+    }
+    if (els.btnHomeSearchClear) {
+      els.btnHomeSearchClear.classList.toggle("hidden", !state.homeSearch);
+    }
+    renderStoriesList();
+    renderScenariosGrid();
+  }
+
   function renderStoriesList() {
     els.homeAdventuresGrid.innerHTML = "";
     if (state.stories.length === 0) {
@@ -1322,7 +1353,18 @@
       return;
     }
 
-    for (const item of state.stories) {
+    const filteredStories = state.stories.filter((item) =>
+      matchesHomeSearch([item.title, item.preview], state.homeSearch)
+    );
+    if (filteredStories.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "empty-state";
+      empty.textContent = `No adventures match "${state.homeSearch.trim()}".`;
+      els.homeAdventuresGrid.appendChild(empty);
+      return;
+    }
+
+    for (const item of filteredStories) {
       const card = document.createElement("div");
       card.className = "home-card clickable";
       card.onclick = () => loadStoryById(item.id);
@@ -1692,7 +1734,30 @@
       return;
     }
 
-    for (const sc of state.scenarios) {
+    const filteredScenarios = state.scenarios.filter((sc) => {
+      const typeLabel =
+        sc.scenario_type === "multiple_choice"
+          ? "Multiple Choice"
+          : sc.scenario_type === "character_creator"
+          ? "Character Creator"
+          : "Story";
+      const choicesText = (sc.choices || [])
+        .map((c) => `${c.label || ""} ${c.description || ""}`)
+        .join(" ");
+      return matchesHomeSearch(
+        [sc.name, sc.description, sc.opening, typeLabel, choicesText],
+        state.homeSearch
+      );
+    });
+    if (filteredScenarios.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "empty-state";
+      empty.textContent = `No scenarios match "${state.homeSearch.trim()}".`;
+      els.homeScenariosGrid.appendChild(empty);
+      return;
+    }
+
+    for (const sc of filteredScenarios) {
       els.homeScenariosGrid.appendChild(buildScenarioCardElement(sc, { isHome: true }));
     }
   }
@@ -4070,6 +4135,24 @@
     els.homeTabs.forEach((tab) => {
       tab.addEventListener("click", () => setHomeTab(tab.dataset.homeTab));
     });
+    if (els.homeSearchInput) {
+      els.homeSearchInput.addEventListener("input", () => {
+        setHomeSearch(els.homeSearchInput.value);
+      });
+      els.homeSearchInput.addEventListener("keydown", (e) => {
+        if (e.key === "Escape" && state.homeSearch) {
+          e.preventDefault();
+          e.stopPropagation();
+          setHomeSearch("");
+        }
+      });
+    }
+    if (els.btnHomeSearchClear) {
+      els.btnHomeSearchClear.addEventListener("click", () => {
+        setHomeSearch("");
+        if (els.homeSearchInput) els.homeSearchInput.focus();
+      });
+    }
     els.btnHomeCreateScenario.addEventListener("click", () => {
       resetScenarioForm();
       openScenarioModal();
