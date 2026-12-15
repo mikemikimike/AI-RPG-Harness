@@ -23,10 +23,13 @@
     editingScenarioBuiltinScript: { enabled: true, library: "", input: "", context: "", output: "" },
     editingScenarioAttachedScripts: [],
     playSetup: null,
+    previewScenario: null,
     scriptEditor: null,
     activeView: "home",
     homeTab: "adventures",
     homeSearch: "",
+    homeSort: "newest",
+    homeTagFilters: [],
   };
 
   const els = {
@@ -62,6 +65,13 @@
     homePaneScenarios: document.getElementById("home-pane-scenarios"),
     homeAdventuresGrid: document.getElementById("home-adventures-grid"),
     homeScenariosGrid: document.getElementById("home-scenarios-grid"),
+    homeSortSelect: document.getElementById("home-sort-select"),
+    homeTagFilterWrap: document.getElementById("home-tag-filter-wrap"),
+    btnHomeTagFilter: document.getElementById("btn-home-tag-filter"),
+    homeTagPopover: document.getElementById("home-tag-popover"),
+    btnHomeTagClear: document.getElementById("btn-home-tag-clear"),
+    homeTagPopoverList: document.getElementById("home-tag-popover-list"),
+    homeActiveTags: document.getElementById("home-active-tags"),
     homeSearchInput: document.getElementById("home-search-input"),
     btnHomeSearchClear: document.getElementById("btn-home-search-clear"),
     btnHomeCreateScenario: document.getElementById("btn-home-create-scenario"),
@@ -71,6 +81,8 @@
     btnCloseScenarios: document.getElementById("btn-close-scenarios"),
     scenarioFormHeading: document.getElementById("scenario-modal-title"),
     scenarioNameInput: document.getElementById("scenario-name-input"),
+    scenarioTagsInput: document.getElementById("scenario-tags-input"),
+    btnAutoTagScenario: document.getElementById("btn-auto-tag-scenario"),
     scenarioTypeSelect: document.getElementById("scenario-type-select"),
     scenarioOpeningWrap: document.getElementById("scenario-opening-wrap"),
     scenarioOpeningInput: document.getElementById("scenario-opening-input"),
@@ -178,6 +190,19 @@
     btnCloseContext: document.getElementById("btn-close-context"),
     contextTotalSummary: document.getElementById("context-total-summary"),
     contextSectionsList: document.getElementById("context-sections-list"),
+
+    scenarioPreviewModal: document.getElementById("scenario-preview-modal"),
+    scenarioPreviewTitle: document.getElementById("scenario-preview-title"),
+    scenarioPreviewType: document.getElementById("scenario-preview-type"),
+    scenarioPreviewTags: document.getElementById("scenario-preview-tags"),
+    scenarioPreviewDescSection: document.getElementById("scenario-preview-desc-section"),
+    scenarioPreviewDesc: document.getElementById("scenario-preview-desc"),
+    scenarioPreviewOpeningSection: document.getElementById("scenario-preview-opening-section"),
+    scenarioPreviewOpening: document.getElementById("scenario-preview-opening"),
+    btnCloseScenarioPreview: document.getElementById("btn-close-scenario-preview"),
+    btnScenarioPreviewClose: document.getElementById("btn-scenario-preview-close"),
+    btnScenarioPreviewEdit: document.getElementById("btn-scenario-preview-edit"),
+    btnScenarioPreviewPlay: document.getElementById("btn-scenario-preview-play"),
 
     playSetupModal: document.getElementById("play-setup-modal"),
     playSetupTitle: document.getElementById("play-setup-title"),
@@ -1299,6 +1324,25 @@
       els.homeSearchInput.placeholder = label;
       els.homeSearchInput.setAttribute("aria-label", label.replace("...", ""));
     }
+    if (els.homeTagPopover && state.homeTab !== "scenarios") {
+      els.homeTagPopover.classList.add("hidden");
+      if (els.btnHomeTagFilter) els.btnHomeTagFilter.setAttribute("aria-expanded", "false");
+    }
+    if (els.homeSortSelect) {
+      const isAdv = state.homeTab === "adventures";
+      Array.from(els.homeSortSelect.options).forEach((opt) => {
+        if (opt.dataset.adventuresOnly) {
+          opt.hidden = !isAdv;
+          opt.disabled = !isAdv;
+        }
+      });
+      if (!isAdv && (state.homeSort === "segments_desc" || state.homeSort === "segments_asc")) {
+        state.homeSort = "newest";
+        els.homeSortSelect.value = "newest";
+        renderScenariosGrid();
+      }
+    }
+    syncHomeTagFilterVisibility();
   }
 
   function setActiveView(view) {
@@ -1353,8 +1397,11 @@
       return;
     }
 
-    const filteredStories = state.stories.filter((item) =>
-      matchesHomeSearch([item.title, item.preview], state.homeSearch)
+    const filteredStories = sortHomeItems(
+      state.stories.filter((item) =>
+        matchesHomeSearch([item.title, item.preview], state.homeSearch)
+      ),
+      "title"
     );
     if (filteredStories.length === 0) {
       const empty = document.createElement("div");
@@ -1569,6 +1616,23 @@
     els.scenarioCcNote.classList.toggle("hidden", stype !== "character_creator");
   }
 
+  function parseScenarioTagsInput(raw) {
+    const out = [];
+    const seen = new Set();
+    for (const part of String(raw || "").split(/[,\n]+/)) {
+      const tag = part.trim().replace(/^["'`#]+|["'`]+$/g, "").replace(/\s+/g, " ").trim();
+      if (!tag || tag.length > 48) continue;
+      const words = tag.split(" ");
+      if (words.length < 1 || words.length > 3) continue;
+      const key = tag.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(tag);
+      if (out.length >= 7) break;
+    }
+    return out;
+  }
+
   function resetScenarioForm() {
     state.editingScenarioId = null;
     state.editingScenarioChoices = [];
@@ -1577,6 +1641,8 @@
     state.editingScenarioAttachedScripts = [];
     els.scenarioFormHeading.textContent = "Create Scenario";
     els.scenarioNameInput.value = "";
+    if (els.scenarioTagsInput) els.scenarioTagsInput.value = "";
+    if (els.btnAutoTagScenario) els.btnAutoTagScenario.classList.add("hidden");
     els.scenarioTypeSelect.value = "story";
     els.scenarioOpeningInput.value = "";
     els.scenarioAiInstructions.value = "";
@@ -1613,6 +1679,8 @@
     state.editingScenarioAttachedScripts = (sc.attached_scripts || []).map((x) => ({ ...x }));
     els.scenarioFormHeading.textContent = "Edit Scenario";
     els.scenarioNameInput.value = sc.name;
+    if (els.scenarioTagsInput) els.scenarioTagsInput.value = (sc.tags || []).join(", ");
+    if (els.btnAutoTagScenario) els.btnAutoTagScenario.classList.remove("hidden");
     els.scenarioTypeSelect.value = sc.scenario_type || "story";
     els.scenarioOpeningInput.value = sc.opening || "";
     els.scenarioAiInstructions.value = sc.ai_instructions || "";
@@ -1631,6 +1699,42 @@
     showScenarioError("");
   }
 
+  function openScenarioPreview(sc) {
+    if (!els.scenarioPreviewModal || !sc) return;
+    state.previewScenario = sc;
+    const typeLabel = sc.scenario_type === "multiple_choice"
+      ? "Multiple Choice"
+      : sc.scenario_type === "character_creator"
+      ? "Character Creator"
+      : "Story";
+    els.scenarioPreviewTitle.textContent = sc.name || "Untitled Scenario";
+    els.scenarioPreviewType.textContent = typeLabel;
+
+    if (els.scenarioPreviewTags) {
+      els.scenarioPreviewTags.innerHTML = "";
+      const tags = Array.isArray(sc.tags) ? sc.tags : [];
+      els.scenarioPreviewTags.classList.toggle("hidden", tags.length === 0);
+      for (const tag of tags) {
+        const pill = document.createElement("span");
+        pill.className = "card-tag-pill";
+        pill.textContent = tag;
+        els.scenarioPreviewTags.appendChild(pill);
+      }
+    }
+
+    const descText = String(sc.description || "").trim();
+    const openingText = String(sc.opening || "").trim();
+    els.scenarioPreviewDesc.textContent = descText || "(No description)";
+    els.scenarioPreviewOpening.textContent = openingText || "(No opening text)";
+    els.scenarioPreviewModal.classList.remove("hidden");
+  }
+
+  function closeScenarioPreview() {
+    if (!els.scenarioPreviewModal) return;
+    els.scenarioPreviewModal.classList.add("hidden");
+    state.previewScenario = null;
+  }
+
   function buildScenarioCardElement(sc, { isHome = false } = {}) {
     const typeLabel = sc.scenario_type === "multiple_choice"
       ? "Multiple Choice"
@@ -1646,7 +1750,7 @@
     const card = document.createElement("div");
     card.className = isHome ? "home-card clickable" : "scenario-card";
     if (isHome) {
-      card.onclick = () => initiatePlayScenario(sc);
+      card.onclick = () => openScenarioPreview(sc);
     }
 
     if (isHome) {
@@ -1670,6 +1774,28 @@
     const opening = document.createElement("div");
     opening.className = isHome ? "home-card-desc" : "scenario-card-opening";
     opening.textContent = sc.description || summaryText;
+
+    let tagsEl = null;
+    const scTags = Array.isArray(sc.tags) ? sc.tags : [];
+    if (scTags.length > 0) {
+      tagsEl = document.createElement("div");
+      tagsEl.className = "card-tags";
+      for (const tag of scTags) {
+        const pill = document.createElement("button");
+        pill.type = "button";
+        pill.className = "card-tag-pill";
+        if (state.homeTagFilters.some((t) => t.toLowerCase() === tag.toLowerCase())) {
+          pill.classList.add("active");
+        }
+        pill.textContent = tag;
+        pill.title = `Filter by "${tag}"`;
+        pill.onclick = (e) => {
+          e.stopPropagation();
+          toggleHomeTagFilter(tag);
+        };
+        tagsEl.appendChild(pill);
+      }
+    }
 
     const actions = document.createElement("div");
     actions.className = isHome ? "home-card-actions" : "scenario-card-actions";
@@ -1710,21 +1836,124 @@
     };
 
     rightBtns.append(editBtn, delBtn);
-    if (!isHome) {
-      const playBtn = document.createElement("button");
-      playBtn.type = "button";
-      playBtn.className = "primary-btn";
-      playBtn.textContent = "Play";
-      playBtn.onclick = () => initiatePlayScenario(sc);
-      actions.append(playBtn, rightBtns);
+    const playBtn = document.createElement("button");
+    playBtn.type = "button";
+    playBtn.className = isHome ? "primary-btn home-card-play-btn" : "primary-btn";
+    playBtn.textContent = "Play";
+    playBtn.onclick = (e) => {
+      e.stopPropagation();
+      initiatePlayScenario(sc);
+    };
+    actions.append(playBtn, rightBtns);
+    if (tagsEl) {
+      card.append(opening, tagsEl, actions);
     } else {
-      actions.append(rightBtns);
+      card.append(opening, actions);
     }
-    card.append(opening, actions);
     return card;
   }
 
+  function sortHomeItems(items, nameKey) {
+    const arr = [...items];
+    if (state.homeSort === "oldest") {
+      arr.sort((a, b) => Number(a.updated_at || 0) - Number(b.updated_at || 0));
+    } else if (state.homeSort === "name") {
+      arr.sort((a, b) => String(a[nameKey] || "").localeCompare(String(b[nameKey] || "")));
+    } else if (state.homeSort === "segments_desc") {
+      arr.sort((a, b) => Number(b.segment_count || 0) - Number(a.segment_count || 0));
+    } else if (state.homeSort === "segments_asc") {
+      arr.sort((a, b) => Number(a.segment_count || 0) - Number(b.segment_count || 0));
+    } else {
+      arr.sort((a, b) => Number(b.updated_at || 0) - Number(a.updated_at || 0));
+    }
+    return arr;
+  }
+
+  function toggleHomeTagFilter(tag) {
+    const lower = String(tag || "").trim().toLowerCase();
+    if (!lower) return;
+    const idx = state.homeTagFilters.findIndex((t) => t.toLowerCase() === lower);
+    if (idx >= 0) {
+      state.homeTagFilters.splice(idx, 1);
+    } else {
+      state.homeTagFilters.push(tag);
+    }
+    renderScenariosGrid();
+  }
+
+  function syncHomeTagFilterVisibility(hasTags = null) {
+    if (!els.homeTagFilterWrap) return;
+    const anyTags = hasTags !== null
+      ? hasTags
+      : state.scenarios.some((sc) => Array.isArray(sc.tags) && sc.tags.length > 0);
+    els.homeTagFilterWrap.classList.toggle("hidden", state.homeTab !== "scenarios" || !anyTags);
+  }
+
+  function renderHomeTagFilterUI() {
+    const counts = new Map();
+    const displayMap = new Map();
+    for (const sc of state.scenarios) {
+      for (const rawTag of sc.tags || []) {
+        const key = String(rawTag || "").trim().toLowerCase();
+        if (!key) continue;
+        counts.set(key, (counts.get(key) || 0) + 1);
+        if (!displayMap.has(key)) displayMap.set(key, rawTag);
+      }
+    }
+    syncHomeTagFilterVisibility(counts.size > 0);
+
+    state.homeTagFilters = state.homeTagFilters.filter((t) => counts.has(t.toLowerCase()));
+    const activeSet = new Set(state.homeTagFilters.map((t) => t.toLowerCase()));
+
+    if (els.btnHomeTagFilter) {
+      els.btnHomeTagFilter.textContent = activeSet.size > 0 ? `🏷 Tags (${activeSet.size})` : "🏷 Tags";
+      els.btnHomeTagFilter.classList.toggle("active", activeSet.size > 0);
+    }
+    if (els.btnHomeTagClear) {
+      els.btnHomeTagClear.classList.toggle("hidden", activeSet.size === 0);
+    }
+
+    if (els.homeTagPopoverList) {
+      els.homeTagPopoverList.innerHTML = "";
+      const sortedKeys = Array.from(counts.keys()).sort((a, b) => {
+        const diff = (counts.get(b) || 0) - (counts.get(a) || 0);
+        return diff !== 0 ? diff : a.localeCompare(b);
+      });
+      for (const key of sortedKeys) {
+        const label = displayMap.get(key);
+        const chip = document.createElement("button");
+        chip.type = "button";
+        chip.className = `home-tag-chip${activeSet.has(key) ? " active" : ""}`;
+        chip.textContent = `${label} (${counts.get(key)})`;
+        chip.onclick = (e) => {
+          e.stopPropagation();
+          toggleHomeTagFilter(label);
+        };
+        els.homeTagPopoverList.appendChild(chip);
+      }
+    }
+
+    if (els.homeActiveTags) {
+      els.homeActiveTags.innerHTML = "";
+      if (state.homeTagFilters.length === 0) {
+        els.homeActiveTags.classList.add("hidden");
+      } else {
+        els.homeActiveTags.classList.remove("hidden");
+        for (const tag of state.homeTagFilters) {
+          const chip = document.createElement("button");
+          chip.type = "button";
+          chip.className = "home-tag-chip active";
+          chip.textContent = `${tag} ×`;
+          chip.title = `Remove "${tag}" filter`;
+          chip.onclick = () => toggleHomeTagFilter(tag);
+          els.homeActiveTags.appendChild(chip);
+        }
+      }
+    }
+  }
+
   function renderScenariosGrid() {
+    renderHomeTagFilterUI();
     els.homeScenariosGrid.innerHTML = "";
     if (state.scenarios.length === 0) {
       const e2 = document.createElement("div");
@@ -1734,25 +1963,38 @@
       return;
     }
 
-    const filteredScenarios = state.scenarios.filter((sc) => {
-      const typeLabel =
-        sc.scenario_type === "multiple_choice"
-          ? "Multiple Choice"
-          : sc.scenario_type === "character_creator"
-          ? "Character Creator"
-          : "Story";
-      const choicesText = (sc.choices || [])
-        .map((c) => `${c.label || ""} ${c.description || ""}`)
-        .join(" ");
-      return matchesHomeSearch(
-        [sc.name, sc.description, sc.opening, typeLabel, choicesText],
-        state.homeSearch
-      );
-    });
+    const activeLower = state.homeTagFilters.map((t) => t.toLowerCase());
+    const filteredScenarios = sortHomeItems(
+      state.scenarios.filter((sc) => {
+        if (activeLower.length > 0) {
+          const scTagSet = new Set((sc.tags || []).map((t) => String(t).toLowerCase()));
+          if (!activeLower.every((req) => scTagSet.has(req))) return false;
+        }
+        const typeLabel =
+          sc.scenario_type === "multiple_choice"
+            ? "Multiple Choice"
+            : sc.scenario_type === "character_creator"
+            ? "Character Creator"
+            : "Story";
+        const choicesText = (sc.choices || [])
+          .map((c) => `${c.label || ""} ${c.description || ""}`)
+          .join(" ");
+        return matchesHomeSearch(
+          [sc.name, sc.description, sc.opening, typeLabel, choicesText, ...(sc.tags || [])],
+          state.homeSearch
+        );
+      }),
+      "name"
+    );
     if (filteredScenarios.length === 0) {
       const empty = document.createElement("div");
       empty.className = "empty-state";
-      empty.textContent = `No scenarios match "${state.homeSearch.trim()}".`;
+      const tagSummary = state.homeTagFilters.join(", ");
+      empty.textContent = activeLower.length > 0 && state.homeSearch.trim()
+        ? `No scenarios with tags (${tagSummary}) match "${state.homeSearch.trim()}".`
+        : activeLower.length > 0
+        ? `No scenarios have all selected tags (${tagSummary}).`
+        : `No scenarios match "${state.homeSearch.trim()}".`;
       els.homeScenariosGrid.appendChild(empty);
       return;
     }
@@ -1803,6 +2045,7 @@
       authors_note: els.scenarioAuthorsNote.value.trim(),
       third_person: els.scenarioThirdPerson.checked,
       character_name: els.scenarioCharacterName.value.trim(),
+      tags: parseScenarioTagsInput(els.scenarioTagsInput?.value || ""),
       story_cards: state.editingScenarioCards,
       builtin_script: state.editingScenarioBuiltinScript,
       attached_scripts: state.editingScenarioAttachedScripts,
@@ -3971,6 +4214,10 @@
         state.playSetup = null;
         return true;
       }
+      if (els.scenarioPreviewModal && !els.scenarioPreviewModal.classList.contains("hidden")) {
+        closeScenarioPreview();
+        return true;
+      }
       if (!els.contextModal.classList.contains("hidden")) {
         els.contextModal.classList.add("hidden");
         return true;
@@ -4153,6 +4400,36 @@
         if (els.homeSearchInput) els.homeSearchInput.focus();
       });
     }
+    if (els.homeSortSelect) {
+      els.homeSortSelect.addEventListener("change", () => {
+        state.homeSort = els.homeSortSelect.value || "newest";
+        renderStoriesList();
+        renderScenariosGrid();
+      });
+    }
+    if (els.btnHomeTagFilter && els.homeTagPopover) {
+      els.btnHomeTagFilter.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const isHidden = els.homeTagPopover.classList.toggle("hidden");
+        els.btnHomeTagFilter.setAttribute("aria-expanded", String(!isHidden));
+      });
+      document.addEventListener("click", (e) => {
+        if (
+          !els.homeTagPopover.classList.contains("hidden") &&
+          !els.homeTagFilterWrap?.contains(e.target)
+        ) {
+          els.homeTagPopover.classList.add("hidden");
+          els.btnHomeTagFilter.setAttribute("aria-expanded", "false");
+        }
+      });
+    }
+    if (els.btnHomeTagClear) {
+      els.btnHomeTagClear.addEventListener("click", (e) => {
+        e.stopPropagation();
+        state.homeTagFilters = [];
+        renderScenariosGrid();
+      });
+    }
     els.btnHomeCreateScenario.addEventListener("click", () => {
       resetScenarioForm();
       openScenarioModal();
@@ -4193,6 +4470,28 @@
         showScenarioError(err.message);
       }
     });
+    els.btnAutoTagScenario?.addEventListener("click", async () => {
+      if (!state.editingScenarioId) return;
+      const prevText = els.btnAutoTagScenario.textContent;
+      els.btnAutoTagScenario.disabled = true;
+      els.btnAutoTagScenario.textContent = "Tagging...";
+      showScenarioError("");
+      try {
+        const res = await api(
+          `/api/scenarios/${encodeURIComponent(state.editingScenarioId)}/auto-tags`,
+          { method: "POST", body: JSON.stringify({}) }
+        );
+        if (els.scenarioTagsInput) {
+          els.scenarioTagsInput.value = (res.tags || []).join(", ");
+        }
+        await refreshScenariosList();
+      } catch (err) {
+        showScenarioError(err.message);
+      } finally {
+        els.btnAutoTagScenario.disabled = false;
+        els.btnAutoTagScenario.textContent = prevText;
+      }
+    });
 
     els.scenarioTypeSelect.addEventListener("change", updateScenarioTypeUI);
     els.btnAddScenarioChoice.addEventListener("click", () => {
@@ -4220,6 +4519,25 @@
     els.btnClosePlaySetup.addEventListener("click", closePlaySetupModal);
     els.playSetupModal.addEventListener("click", (e) => {
       if (e.target === els.playSetupModal) closePlaySetupModal();
+    });
+    els.btnCloseScenarioPreview?.addEventListener("click", closeScenarioPreview);
+    els.btnScenarioPreviewClose?.addEventListener("click", closeScenarioPreview);
+    els.scenarioPreviewModal?.addEventListener("click", (e) => {
+      if (e.target === els.scenarioPreviewModal) closeScenarioPreview();
+    });
+    els.btnScenarioPreviewEdit?.addEventListener("click", () => {
+      const sc = state.previewScenario;
+      closeScenarioPreview();
+      if (sc) {
+        loadScenarioIntoEditor(sc);
+        openScenarioModal();
+        els.scenarioNameInput.focus();
+      }
+    });
+    els.btnScenarioPreviewPlay?.addEventListener("click", () => {
+      const sc = state.previewScenario;
+      closeScenarioPreview();
+      if (sc) initiatePlayScenario(sc);
     });
     els.btnSetupInnerSelf?.addEventListener("click", () => {
       if (!state.playSetup) return;

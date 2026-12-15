@@ -1,7 +1,31 @@
 {
   "id": "tavern",
   "name": "The Rusty Lantern",
+  "description": "",
+  "scenario_type": "story",
   "opening": "Rain hammers against the shuttered windows of The Rusty Lantern. Inside, a peat fire crackles weakly in the hearth, casting long shadows across rough-hewn tables. Behind the scarred oak bar, a one-eyed innkeeper polishes a mug with a gray rag while a hooded figure in the far corner watches the door. An empty wooden bucket sits beside the hearth.",
+  "choices": [],
+  "ai_instructions": "",
+  "story_summary": "",
+  "plot_essentials": "",
+  "authors_note": "",
+  "third_person": false,
+  "character_name": "",
+  "tags": [
+    "Tavern",
+    "Fantasy",
+    "Multiple Choice",
+    "RPG"
+  ],
+  "story_cards": [],
+  "builtin_script": {
+    "enabled": true,
+    "library": "",
+    "input": "",
+    "context": "",
+    "output": ""
+  },
+  "attached_scripts": [],
   "created_at": 1794905193.7570593,
-  "updated_at": 1794905193.7570763
+  "updated_at": 1797350990.2274888
 }

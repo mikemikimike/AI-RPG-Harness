@@ -2678,11 +2678,96 @@ button:disabled {
   flex-wrap: wrap;
 }
 
+.home-controls-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  width: 100%;
+}
+
 .home-search-bar {
   position: relative;
   display: flex;
   align-items: center;
-  width: 100%;
+  flex: 1 1 240px;
+  min-width: 0;
+}
+
+.home-controls-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.home-sort-select,
+.home-filter-btn {
+  background: var(--bg-elev);
+  border: 1px solid var(--border);
+  color: var(--text);
+  border-radius: 10px;
+  padding: 9px 12px;
+  font-family: inherit;
+  font-size: 0.86rem;
+  cursor: pointer;
+  transition: border-color 0.15s, background 0.15s;
+}
+
+.home-sort-select:hover,
+.home-filter-btn:hover,
+.home-sort-select:focus,
+.home-filter-btn:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.home-filter-btn.active {
+  border-color: var(--accent);
+  background: rgba(124, 92, 255, 0.14);
+}
+
+.home-tag-filter-wrap {
+  position: relative;
+}
+
+.home-tag-popover {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 6px);
+  width: min(380px, 90vw);
+  max-height: 320px;
+  overflow-y: auto;
+  z-index: 60;
+  background: var(--bg-panel);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 12px;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+}
+
+.home-tag-popover-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 10px;
+  font-size: 0.82rem;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.home-tag-popover-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.home-active-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 10px;
 }
 
 .home-search-icon {
@@ -2745,6 +2830,61 @@ button:disabled {
 .home-grid .empty-state {
   grid-column: 1 / -1;
   padding: 32px 12px;
+}
+
+.home-tag-chip {
+  background: var(--bg-elev);
+  border: 1px solid var(--border);
+  color: var(--text-muted);
+  border-radius: 999px;
+  padding: 4px 10px;
+  font-size: 0.76rem;
+  font-family: inherit;
+  cursor: pointer;
+  transition: border-color 0.15s, color 0.15s, background 0.15s;
+}
+
+.home-tag-chip:hover {
+  color: var(--text);
+  border-color: var(--accent);
+}
+
+.home-tag-chip.active {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+}
+
+.card-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 2px;
+}
+
+.card-tag-pill {
+  background: var(--bg-panel);
+  border: 1px solid var(--border);
+  color: var(--text-muted);
+  border-radius: 999px;
+  padding: 2px 8px;
+  font-size: 0.7rem;
+  font-family: inherit;
+  cursor: pointer;
+  transition: border-color 0.15s, color 0.15s;
+}
+
+.card-tag-pill:hover,
+.card-tag-pill.active {
+  border-color: var(--accent);
+  color: var(--text);
+}
+
+.scenario-tags-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
 }
 
 .home-grid {
@@ -2812,17 +2952,76 @@ button:disabled {
 .home-card-actions {
   display: flex;
   align-items: center;
-  justify-content: flex-end;
+  justify-content: space-between;
   gap: 8px;
   margin-top: 2px;
+}
+
+.home-card-play-btn {
+  padding: 6px 14px;
+  font-size: 0.82rem;
 }
 
 .home-card-btns {
   display: flex;
   gap: 6px;
+  margin-left: auto;
+}
+
+.scenario-preview-body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 4px 0 12px;
+  overflow-y: auto;
+  max-height: 65vh;
+}
+
+.scenario-preview-section {
+  background: var(--bg-elev);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 12px 14px;
+}
+
+.scenario-preview-label {
+  font-size: 0.75rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+  margin-bottom: 6px;
+}
+
+.scenario-preview-text {
+  font-size: 0.92rem;
+  line-height: 1.55;
+  color: var(--text);
+  white-space: pre-wrap;
+  word-break: break-word;
 }
 
 @media (max-width: 720px) {
+  .home-controls-actions {
+    width: 100%;
+  }
+
+  .home-sort-select {
+    flex: 1 1 0;
+    min-width: 0;
+  }
+
+  .home-tag-filter-wrap {
+    position: static;
+  }
+
+  .home-tag-popover {
+    left: 0;
+    right: 0;
+    width: 100%;
+    max-height: 55vh;
+  }
+
   .topbar {
     flex-wrap: nowrap;
     padding: 8px 10px;

@@ -5,6 +5,7 @@ import http.client
 import json
 import mimetypes
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -63,9 +64,12 @@ from harness import (
     load_scenario,
     load_script,
     load_story,
+    load_tag_library,
+    normalize_scenario_tags,
     public_endpoint_config,
     push_undo_snapshot,
     redo_story,
+    register_tags_in_library,
     remove_repeated_leading_sentences,
     run_story_scripts,
     save_default_settings,
@@ -1230,6 +1234,7 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                 self._send_error_json(400, "Expected JSON object to import")
                 return
             sc = import_aidungeon_json(raw_obj)
+            sc = _auto_tag_imported_scenario(sc)
             self._send_json(201, {"scenario": sc.to_dict()})
             return
 
@@ -1247,7 +1252,31 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                 self._send_error_json(502, f"Failed to fetch AI Dungeon scenario: {e}")
                 return
             sc = import_aidungeon_json(raw_obj)
+            sc = _auto_tag_imported_scenario(sc)
             self._send_json(201, {"scenario": sc.to_dict()})
+            return
+
+        parts = [p for p in path.split("/") if p]
+        if len(parts) == 4 and parts[0] == "api" and parts[1] == "scenarios" and parts[3] == "auto-tags":
+            scenario_id = parts[2]
+            sc = load_scenario(scenario_id)
+            if sc is None:
+                self._send_error_json(404, "Scenario not found")
+                return
+            try:
+                tags = generate_scenario_tags(sc)
+            except Exception as e:
+                self._send_error_json(502, f"Failed to generate tags: {e}")
+                return
+            with get_scenario_lock(scenario_id):
+                latest = load_scenario(scenario_id)
+                if latest is None:
+                    self._send_error_json(404, "Scenario not found")
+                    return
+                latest.tags = tags
+                save_scenario(latest)
+                sc_dict = latest.to_dict()
+            self._send_json(200, {"scenario": sc_dict, "tags": tags})
             return
 
         if path == "/api/scenarios":
@@ -1273,6 +1302,7 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                 authors_note=str(body.get("authors_note") or ""),
                 third_person=bool(body.get("third_person", False)),
                 character_name=str(body.get("character_name") or ""),
+                tags=body.get("tags") if isinstance(body.get("tags"), (list, str)) else None,
                 story_cards=body.get("story_cards") if isinstance(body.get("story_cards"), list) else None,
                 builtin_script=body.get("builtin_script") if isinstance(body.get("builtin_script"), dict) else None,
                 attached_scripts=body.get("attached_scripts") if isinstance(body.get("attached_scripts"), list) else None,
@@ -1456,6 +1486,8 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                     sc.third_person = bool(body["third_person"])
                 if "character_name" in body:
                     sc.character_name = str(body["character_name"]).strip()
+                if "tags" in body:
+                    sc.tags = normalize_scenario_tags(body["tags"])
                 if "story_cards" in body and isinstance(body["story_cards"], list):
                     sc.story_cards = [StoryCard.from_dict(c) for c in body["story_cards"]]
                 if "builtin_script" in body and isinstance(body["builtin_script"], dict):
@@ -2312,7 +2344,12 @@ def _run_generation_job(
         job.finish()
 
 
-def _call_llm_oneshot(system_prompt: str, user_prompt: str, max_tokens: int = 200) -> str:
+def _call_llm_oneshot(
+    system_prompt: str,
+    user_prompt: str,
+    max_tokens: int = 200,
+    timeout: int = 60,
+) -> str:
     cfg = _active_endpoint()
     active_url = str(cfg.get("llm_url") or LLM_URL).rstrip("/")
     api_key = str(cfg.get("api_key") or "")
@@ -2333,11 +2370,187 @@ def _call_llm_oneshot(system_prompt: str, user_prompt: str, max_tokens: int = 20
         headers=_llm_headers(api_key),
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=60) as resp:
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
         data = json.loads(resp.read().decode("utf-8"))
         return (
             ((data.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
         ).strip()
+
+
+_SCENARIO_TAG_SYSTEM_PROMPT = (
+    "You are a scenario tagging assistant for an interactive fiction / RPG platform.\n"
+    "Analyze the provided scenario and output 2 to 7 concise tags that best describe its genre, setting, themes, tropes, or format.\n"
+    "Rules:\n"
+    "- STRONGLY PREFER choosing tags verbatim from the provided Existing Tag Library whenever they fit.\n"
+    "- Avoid redundant or near-duplicate tags (e.g., do not output both 'College' and 'University', or both 'Slow Burn' and 'Slow Burn Romance').\n"
+    "- Only invent a NEW tag if no tag in the Existing Tag Library captures an essential aspect of the scenario.\n"
+    "- Each tag must be 1 to 3 words, or an acronym (e.g., \"Sci-Fi\", \"RPG\", \"Dark Fantasy\", \"Slice of Life\").\n"
+    "- Output between 2 and 7 tags.\n"
+    "- Use Title Case (or standard uppercase for acronyms like \"RPG\", \"SCP\", \"WW2\", \"AI\", \"NSFW\").\n"
+    "- Do not include hashtags (#), numbering, or explanations.\n"
+    "- Return ONLY a JSON array of strings, e.g. [\"Dark Fantasy\", \"Mystery\", \"Magic Academy\"]."
+)
+
+
+def _format_scenario_cards_text(cards: list[Any]) -> list[str]:
+    lines: list[str] = []
+    for c in cards:
+        if isinstance(c, StoryCard):
+            ctype, title, keys, entry = c.card_type, c.title, c.keys, c.entry
+            desc = ""
+        elif isinstance(c, dict):
+            ctype = str(c.get("card_type") or c.get("type") or "Custom")
+            title = str(c.get("title") or "")
+            keys = str(c.get("keys") or "")
+            entry = str(c.get("entry") or c.get("value") or "")
+            desc = str(c.get("description") or "")
+        else:
+            continue
+        header = f"[{ctype}] {title}".strip()
+        if keys:
+            header += f" (keys: {keys})"
+        body_parts = [p for p in (entry.strip(), desc.strip()) if p]
+        if header or body_parts:
+            lines.append(f"- {header}" + (f": {' | '.join(body_parts)}" if body_parts else ""))
+    return lines
+
+
+def _collect_scenario_text_for_tagging(sc: Scenario, max_tokens: int | None = None) -> str:
+    sections: list[str] = []
+    if sc.name:
+        sections.append(f"Name: {sc.name}")
+    if sc.scenario_type:
+        sections.append(f"Type: {sc.scenario_type}")
+    if sc.character_name:
+        sections.append(f"Character Name: {sc.character_name}")
+    if sc.description:
+        sections.append(f"Description:\n{sc.description}")
+    if sc.opening:
+        sections.append(f"Opening:\n{sc.opening}")
+    if sc.plot_essentials:
+        sections.append(f"Plot Essentials:\n{sc.plot_essentials}")
+    if sc.story_summary:
+        sections.append(f"Story Summary:\n{sc.story_summary}")
+    if sc.ai_instructions:
+        sections.append(f"AI Instructions:\n{sc.ai_instructions}")
+    if sc.authors_note:
+        sections.append(f"Author's Note:\n{sc.authors_note}")
+
+    if sc.choices:
+        choice_lines: list[str] = []
+
+        def _walk_choices(nodes: list[dict[str, Any]], depth: int = 0) -> None:
+            indent = "  " * depth
+            for node in nodes:
+                if not isinstance(node, dict):
+                    continue
+                label = str(node.get("label") or "").strip()
+                desc = str(node.get("description") or "").strip()
+                if label or desc:
+                    choice_lines.append(f"{indent}- {label}" + (f": {desc}" if desc else ""))
+                for key, title in (
+                    ("opening", "Opening"),
+                    ("plot_essentials", "Plot Essentials"),
+                    ("story_summary", "Story Summary"),
+                    ("ai_instructions", "AI Instructions"),
+                    ("authors_note", "Author's Note"),
+                ):
+                    val = str(node.get(key) or "").strip()
+                    if val:
+                        choice_lines.append(f"{indent}  {title}: {val}")
+                ncards = node.get("story_cards")
+                if isinstance(ncards, list) and ncards:
+                    for cl in _format_scenario_cards_text(ncards):
+                        choice_lines.append(f"{indent}  {cl}")
+                sub = node.get("choices")
+                if isinstance(sub, list) and sub:
+                    _walk_choices(sub, depth + 1)
+
+        _walk_choices(sc.choices)
+        if choice_lines:
+            sections.append("Choices:\n" + "\n".join(choice_lines))
+
+    if sc.story_cards:
+        card_lines = _format_scenario_cards_text(sc.story_cards)
+        if card_lines:
+            sections.append("Story Cards:\n" + "\n".join(card_lines))
+
+    full_text = "\n\n".join(sections).strip()
+    if max_tokens and max_tokens > 0 and estimate_tokens(full_text) > max_tokens:
+        # Trim cleanly to fit the active model's context window
+        char_limit = max(2000, int(max_tokens * 3.2))
+        full_text = full_text[:char_limit]
+        while estimate_tokens(full_text) > max_tokens and len(full_text) > 1000:
+            full_text = full_text[: int(len(full_text) * 0.85)]
+    return full_text
+
+
+def _parse_llm_tags_response(
+    raw_text: str,
+    max_tags: int = 7,
+    canonical_map: dict[str, str] | None = None,
+) -> list[str]:
+    text = re.sub(r"<think>[\s\S]*?</think>", "", str(raw_text or ""), flags=re.IGNORECASE).strip()
+    text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.IGNORECASE).strip()
+    parsed: Any = None
+    try:
+        parsed = json.loads(text)
+    except Exception:
+        m = re.search(r"\[[\s\S]*\]", text)
+        if m:
+            try:
+                parsed = json.loads(m.group(0))
+            except Exception:
+                parsed = None
+    if isinstance(parsed, list):
+        return normalize_scenario_tags(parsed, max_tags=max_tags, canonical_map=canonical_map)
+    lines = [
+        re.sub(r"^\s*(?:[-*•]+|\d+[.)])\s*", "", part).strip()
+        for part in re.split(r"[,\n]+", text)
+    ]
+    return normalize_scenario_tags(lines, max_tags=max_tags, canonical_map=canonical_map)
+
+
+def generate_scenario_tags(sc: Scenario) -> list[str]:
+    library = load_tag_library()
+    canonical_map = {t.lower(): t for t in library}
+    max_ctx = get_effective_max_context() or 32768
+    library_text = ", ".join(library)
+    library_tokens = estimate_tokens(library_text) + 128
+    budget = max(2048, max_ctx - 1024 - library_tokens)
+    scenario_text = _collect_scenario_text_for_tagging(sc, max_tokens=budget)
+    if not scenario_text:
+        return []
+    user_prompt = (
+        f"Existing Tag Library:\n{library_text}\n\n"
+        f"Scenario:\n\n{scenario_text}"
+    )
+    raw = _call_llm_oneshot(
+        _SCENARIO_TAG_SYSTEM_PROMPT,
+        user_prompt,
+        max_tokens=200,
+        timeout=180,
+    )
+    tags = _parse_llm_tags_response(raw, max_tags=7, canonical_map=canonical_map)
+    if tags:
+        register_tags_in_library(tags)
+    return tags
+
+
+def _auto_tag_imported_scenario(sc: Scenario) -> Scenario:
+    try:
+        tags = generate_scenario_tags(sc)
+        if tags:
+            with get_scenario_lock(sc.id):
+                latest = load_scenario(sc.id)
+                if latest is not None:
+                    latest.tags = tags
+                    return save_scenario(latest)
+                sc.tags = tags
+                return save_scenario(sc)
+    except Exception as e:
+        print(f"[auto-tag] Warning: failed to tag imported scenario {sc.id}: {e}", file=sys.stderr)
+    return sc
 
 
 def _schedule_memory_maintenance(story_id: str) -> None:

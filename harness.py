@@ -26,6 +26,8 @@ from script_runner import run_js_hook
 STORIES_DIR = Path(__file__).parent / "stories"
 SCENARIOS_DIR = Path(__file__).parent / "scenarios"
 SCRIPTS_DIR = Path(__file__).parent / "scripts"
+TAG_LIBRARY_PATH = Path(__file__).parent / "tag_library.json"
+_TAG_LIBRARY_LOCK = threading.Lock()
 
 DEFAULT_AI_INSTRUCTIONS = (
     "You are an AI Game Master providing an immersive, interactive RPG experience.\n"
@@ -854,6 +856,7 @@ class Scenario:
     authors_note: str = ""
     third_person: bool = False
     character_name: str = ""
+    tags: list[str] = field(default_factory=list)
     story_cards: list[StoryCard] = field(default_factory=list)
     builtin_script: dict[str, Any] = field(default_factory=_default_builtin_script)
     attached_scripts: list[dict[str, Any]] = field(default_factory=list)
@@ -889,6 +892,7 @@ class Scenario:
             authors_note=str(data.get("authors_note") or ""),
             third_person=bool(data.get("third_person")),
             character_name=str(data.get("character_name") or ""),
+            tags=normalize_scenario_tags(data.get("tags") or []),
             story_cards=[StoryCard.from_dict(c) for c in cards_list if isinstance(c, dict)],
             builtin_script=_normalize_builtin_script(data.get("builtin_script")),
             attached_scripts=_normalize_attached_scripts(data.get("attached_scripts")),
@@ -911,6 +915,7 @@ class Story:
     authors_note: str = ""
     third_person: bool = False
     character_name: str = ""
+    tags: list[str] = field(default_factory=list)
     story_cards: list[StoryCard] = field(default_factory=list)
     memories: list[MemoryItem] = field(default_factory=list)
     last_summarized_count: int = 0
@@ -2294,6 +2299,144 @@ def apply_placeholders(text: str, answers: dict[str, str] | None) -> str:
     return PLACEHOLDER_RE.sub(_repl, text)
 
 
+DEFAULT_TAG_LIBRARY: list[str] = [
+    # Genres & Subgenres
+    "Fantasy", "High Fantasy", "Dark Fantasy", "Urban Fantasy", "Sword & Sorcery",
+    "Sci-Fi", "Cyberpunk", "Space Opera", "Post-Apocalyptic", "Dystopian", "Steampunk",
+    "Horror", "Gothic", "Mystery", "Thriller", "Action", "Adventure",
+    "Comedy", "Romantic Comedy", "Drama", "Slice of Life", "Romance",
+    "Historical", "Supernatural", "LitRPG", "Isekai", "Erotica",
+    # Settings
+    "Modern", "Medieval", "Victorian", "Feudal Japan",
+    "High School", "College", "Office", "Academy", "Magic Academy",
+    "Space Station", "Tavern", "Manor", "Dungeon", "Wilderness",
+    # Themes & Tropes
+    "Enemies to Lovers", "Rivals to Lovers", "Friends to Lovers", "Childhood Friends",
+    "Love Triangle", "Arranged Marriage", "Forbidden Romance", "Slow Burn",
+    "Second Chance", "Forced Proximity", "Fake Dating", "Secret Identity",
+    "Misunderstanding", "Time Loop", "Found Family", "Revenge", "Rebellion",
+    "Survival", "Warfare", "Heist", "Political Intrigue", "Moral Ambiguity",
+    "Corruption", "Redemption", "OP Protagonist", "Gender Swap", "Transformation",
+    "Crossdressing", "Vampire", "Demon", "Magic", "Necromancy", "AI", "Superpowers",
+    "Anime-Inspired", "Cosplay", "Music", "Bullying", "Jealousy",
+    # Format & Content
+    "RPG", "Multiple Choice", "Character Creator", "Dungeon Crawl", "NSFW",
+]
+
+TAG_SYNONYMS: dict[str, str] = {
+    "college setting": "College",
+    "university": "College",
+    "university setting": "College",
+    "high school setting": "High School",
+    "office setting": "Office",
+    "modern setting": "Modern",
+    "contemporary": "Modern",
+    "contemporary setting": "Modern",
+    "tavern setting": "Tavern",
+    "manor setting": "Manor",
+    "academy setting": "Academy",
+    "historical fiction": "Historical",
+    "slow-burn": "Slow Burn",
+    "slow burn romance": "Slow Burn",
+    "slow-burn romance": "Slow Burn",
+    "slow-burn seduction": "Slow Burn",
+    "character customization": "Character Creator",
+    "character creation": "Character Creator",
+    "relationship drama": "Drama",
+    "rumor drama": "Drama",
+    "comedy drama": "Comedy",
+    "gothic drama": "Gothic",
+    "branching paths": "Multiple Choice",
+    "ai dungeon master": "RPG",
+    "text rpg": "RPG",
+    "character rp": "RPG",
+    "adult": "NSFW",
+    "adult romance": "NSFW",
+    "nsfw humor": "NSFW",
+    "sword duels": "Sword & Sorcery",
+    "jealousy love triangle": "Love Triangle",
+    "vampire romance": "Vampire",
+    "demon familiar": "Demon",
+}
+
+
+def load_tag_library() -> list[str]:
+    """Load the persistent canonical tag library, seeding from DEFAULT_TAG_LIBRARY if absent."""
+    with _TAG_LIBRARY_LOCK:
+        if TAG_LIBRARY_PATH.exists():
+            try:
+                data = json.loads(TAG_LIBRARY_PATH.read_text(encoding="utf-8"))
+                raw = data.get("tags") if isinstance(data, dict) else data
+                if isinstance(raw, list) and raw:
+                    return normalize_scenario_tags(raw, max_tags=500)
+            except (OSError, json.JSONDecodeError, ValueError):
+                pass
+        seeded = normalize_scenario_tags(DEFAULT_TAG_LIBRARY, max_tags=500)
+        _atomic_write_text(TAG_LIBRARY_PATH, json.dumps({"tags": seeded}, indent=2))
+        return seeded
+
+
+def register_tags_in_library(new_tags: list[str]) -> list[str]:
+    """Add any new canonical tags to tag_library.json and return the updated library."""
+    if not new_tags:
+        return load_tag_library()
+    with _TAG_LIBRARY_LOCK:
+        existing: list[str] = []
+        if TAG_LIBRARY_PATH.exists():
+            try:
+                data = json.loads(TAG_LIBRARY_PATH.read_text(encoding="utf-8"))
+                raw = data.get("tags") if isinstance(data, dict) else data
+                if isinstance(raw, list):
+                    existing = raw
+            except (OSError, json.JSONDecodeError, ValueError):
+                existing = []
+        if not existing:
+            existing = list(DEFAULT_TAG_LIBRARY)
+        merged = normalize_scenario_tags([*existing, *new_tags], max_tags=500)
+        _atomic_write_text(TAG_LIBRARY_PATH, json.dumps({"tags": merged}, indent=2))
+        return merged
+
+
+def normalize_scenario_tags(
+    raw_tags: Any,
+    max_tags: int = 7,
+    canonical_map: dict[str, str] | None = None,
+) -> list[str]:
+    """Normalize scenario tags: 1-3 words (or acronym), canonicalized, deduplicated, max N."""
+    if isinstance(raw_tags, str):
+        candidates: list[Any] = re.split(r"[,\n]+", raw_tags)
+    elif isinstance(raw_tags, (list, tuple)):
+        candidates = list(raw_tags)
+    else:
+        return []
+
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in candidates:
+        if item is None:
+            continue
+        tag = str(item).strip().strip("\"'`").lstrip("#").strip()
+        tag = re.sub(r"\s+", " ", tag)
+        if not tag or len(tag) > 48:
+            continue
+        syn = TAG_SYNONYMS.get(tag.lower())
+        if syn:
+            tag = syn
+        if canonical_map and tag.lower() in canonical_map:
+            tag = canonical_map[tag.lower()]
+        words = tag.split(" ")
+        if not (1 <= len(words) <= 3):
+            continue
+        key = tag.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(tag)
+        if len(out) >= max_tags:
+            break
+    return out
+
+
 def create_scenario(
     name: str,
     opening: str = "",
@@ -2306,6 +2449,7 @@ def create_scenario(
     authors_note: str = "",
     third_person: bool = False,
     character_name: str = "",
+    tags: list[str] | None = None,
     story_cards: list[dict[str, Any]] | None = None,
     builtin_script: dict[str, Any] | None = None,
     attached_scripts: list[dict[str, Any]] | None = None,
@@ -2327,6 +2471,7 @@ def create_scenario(
         authors_note=authors_note.strip(),
         third_person=bool(third_person),
         character_name=character_name.strip(),
+        tags=normalize_scenario_tags(tags or []),
         story_cards=[StoryCard.from_dict(c) for c in (story_cards or [])],
         builtin_script=_normalize_builtin_script(builtin_script),
         attached_scripts=_normalize_attached_scripts(attached_scripts),
@@ -2503,6 +2648,7 @@ def import_aidungeon_json(raw: dict[str, Any]) -> Scenario:
     else:
         stype = "story"
 
+    raw_tags = details.get("tags") or src.get("tags") or raw.get("tags") or []
     sc = Scenario(
         id=uuid.uuid4().hex[:10],
         name=title,
@@ -2515,6 +2661,7 @@ def import_aidungeon_json(raw: dict[str, Any]) -> Scenario:
         plot_essentials=plot_essentials,
         authors_note=authors_note,
         third_person=third_person,
+        tags=normalize_scenario_tags(raw_tags),
         story_cards=cards,
     )
     return save_scenario(sc)
@@ -2801,6 +2948,7 @@ def create_story_from_scenario(
         scenario_id=scenario.id if scenario else "",
         description=scenario.description if scenario else "",
         world_description=world_desc,
+        tags=list(scenario.tags) if scenario else [],
         ai_instructions=apply_placeholders(
             eff_ai_instructions.strip()
             if eff_ai_instructions.strip()

@@ -1,7 +1,31 @@
 {
   "id": "station",
   "name": "Orbital Relay 9",
+  "description": "",
+  "scenario_type": "story",
   "opening": "Amber emergency strobes pulse down the narrow corridor of Orbital Relay 9. Your boots clank softly against the grated deck as your wrist-lamp cuts through drifting wisps of coolant mist. Ahead, the airlock to the central ops bay hangs half-open, and a faint, rhythmic tapping echoes from somewhere inside.",
+  "choices": [],
+  "ai_instructions": "",
+  "story_summary": "",
+  "plot_essentials": "",
+  "authors_note": "",
+  "third_person": false,
+  "character_name": "",
+  "tags": [
+    "Sci-Fi",
+    "Space Station",
+    "Mystery",
+    "RPG"
+  ],
+  "story_cards": [],
+  "builtin_script": {
+    "enabled": true,
+    "library": "",
+    "input": "",
+    "context": "",
+    "output": ""
+  },
+  "attached_scripts": [],
   "created_at": 1794905193.7573035,
-  "updated_at": 1794905193.7573192
+  "updated_at": 1797350997.0629013
 }

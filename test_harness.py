@@ -97,6 +97,8 @@ class TestServerAPI(unittest.TestCase):
         self.orig_stories_dir = harness.STORIES_DIR
         self.orig_scenarios_dir = harness.SCENARIOS_DIR
         self.orig_scripts_dir = harness.SCRIPTS_DIR
+        self.orig_auto_tag = server._auto_tag_imported_scenario
+        server._auto_tag_imported_scenario = lambda sc: sc
         harness.STORIES_DIR = Path(self.tmp.name) / "stories"
         harness.SCENARIOS_DIR = Path(self.tmp.name) / "scenarios"
         harness.SCRIPTS_DIR = Path(self.tmp.name) / "scripts"
@@ -111,6 +113,7 @@ class TestServerAPI(unittest.TestCase):
         harness.STORIES_DIR = self.orig_stories_dir
         harness.SCENARIOS_DIR = self.orig_scenarios_dir
         harness.SCRIPTS_DIR = self.orig_scripts_dir
+        server._auto_tag_imported_scenario = self.orig_auto_tag
         self.tmp.cleanup()
 
     def _req(self, method: str, path: str, body: dict | None = None):
@@ -2974,6 +2977,124 @@ class TestServerAPI(unittest.TestCase):
                 conn.close()
         finally:
             server.STATIC_DIR = orig_static_dir
+
+
+class ScenarioTagsTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = TemporaryDirectory()
+        self.orig_scenarios_dir = harness.SCENARIOS_DIR
+        self.orig_stories_dir = harness.STORIES_DIR
+        self.orig_tag_library_path = harness.TAG_LIBRARY_PATH
+        harness.SCENARIOS_DIR = Path(self.tmp.name) / "scenarios"
+        harness.STORIES_DIR = Path(self.tmp.name) / "stories"
+        harness.TAG_LIBRARY_PATH = Path(self.tmp.name) / "tag_library.json"
+        harness.ensure_scenarios_dir()
+        harness.ensure_stories_dir()
+
+    def tearDown(self) -> None:
+        harness.SCENARIOS_DIR = self.orig_scenarios_dir
+        harness.STORIES_DIR = self.orig_stories_dir
+        harness.TAG_LIBRARY_PATH = self.orig_tag_library_path
+        self.tmp.cleanup()
+
+    def test_normalize_and_parse_tags(self) -> None:
+        tags = harness.normalize_scenario_tags([
+            "#RPG",
+            "College Setting",
+            "University Setting",
+            "Dark Fantasy",
+            "dark fantasy",
+            "Too Many Words In This Tag",
+            "Sci-Fi",
+            "Time Loop",
+            "Mystery",
+            "Isekai",
+            "Magic Academy",
+            "Extra Tag",
+        ])
+        self.assertEqual(
+            tags,
+            ["RPG", "College", "Dark Fantasy", "Sci-Fi", "Time Loop", "Mystery", "Isekai"],
+        )
+
+        lib = harness.load_tag_library()
+        self.assertIn("Fantasy", lib)
+        harness.register_tags_in_library(["Custom Tag"])
+        self.assertIn("Custom Tag", harness.load_tag_library())
+
+        parsed = server._parse_llm_tags_response(
+            '<think>reasoning</think>\n```json\n["Cyberpunk", "AI", "Neo Noir", "Four Words Too Long"]\n```'
+        )
+        self.assertEqual(parsed, ["Cyberpunk", "AI", "Neo Noir"])
+
+        parsed_bullets = server._parse_llm_tags_response("- Fantasy\n- Slice of Life\n- RPG")
+        self.assertEqual(parsed_bullets, ["Fantasy", "Slice of Life", "RPG"])
+
+    def test_scenario_tags_persistence_and_story_inheritance(self) -> None:
+        sc = harness.create_scenario(
+            name="Neon Heist",
+            opening="You jack into the orbital mainframe.",
+            description="A high-stakes cyberpunk infiltration.",
+            tags=["Cyberpunk", "Heist", "Sci-Fi"],
+            story_cards=[{"title": "ICE", "card_type": "Tech", "keys": "ice", "entry": "Intrusion Countermeasures"}],
+        )
+        loaded = harness.load_scenario(sc.id)
+        self.assertIsNotNone(loaded)
+        assert loaded is not None
+        self.assertEqual(loaded.tags, ["Cyberpunk", "Heist", "Sci-Fi"])
+
+        full_text = server._collect_scenario_text_for_tagging(loaded)
+        self.assertIn("Neon Heist", full_text)
+        self.assertIn("orbital mainframe", full_text)
+        self.assertIn("Intrusion Countermeasures", full_text)
+
+        story = harness.create_story_from_scenario(scenario_id=sc.id)
+        self.assertEqual(story.tags, ["Cyberpunk", "Heist", "Sci-Fi"])
+
+    def test_import_and_auto_tags_endpoints(self) -> None:
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.RPGRequestHandler)
+        port = httpd.server_address[1]
+        t = threading.Thread(target=httpd.serve_forever, daemon=True)
+        t.start()
+        orig_oneshot = server._call_llm_oneshot
+        orig_ctx = server.get_effective_max_context
+        try:
+            server.get_effective_max_context = lambda: 32768
+            server._call_llm_oneshot = lambda sys_p, user_p, max_tokens=200, timeout=60: (
+                '["Dark Fantasy", "RPG", "Dungeon Crawl", "Too Many Words Should Skip"]'
+            )
+
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            try:
+                body = json.dumps({
+                    "data": {
+                        "title": "Crypt of Ash",
+                        "description": "Explore a cursed underground necropolis.",
+                        "prompt": "You descend the moss-covered steps.",
+                    }
+                })
+                conn.request("POST", "/api/scenarios/import", body=body, headers={"Content-Type": "application/json"})
+                resp = conn.getresponse()
+                data = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(resp.status, 201)
+                sc_id = data["scenario"]["id"]
+                self.assertEqual(data["scenario"]["tags"], ["Dark Fantasy", "RPG", "Dungeon Crawl"])
+
+                # Regenerate tags via /auto-tags endpoint
+                server._call_llm_oneshot = lambda sys_p, user_p, max_tokens=200, timeout=60: '["Necromancy", "Survival"]'
+                conn.request("POST", f"/api/scenarios/{sc_id}/auto-tags", body="{}", headers={"Content-Type": "application/json"})
+                resp2 = conn.getresponse()
+                data2 = json.loads(resp2.read().decode("utf-8"))
+                self.assertEqual(resp2.status, 200)
+                self.assertEqual(data2["tags"], ["Necromancy", "Survival"])
+                self.assertEqual(data2["scenario"]["tags"], ["Necromancy", "Survival"])
+            finally:
+                conn.close()
+        finally:
+            server._call_llm_oneshot = orig_oneshot
+            server.get_effective_max_context = orig_ctx
+            httpd.shutdown()
+            httpd.server_close()
 
 
 if __name__ == "__main__":
