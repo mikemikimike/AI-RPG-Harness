@@ -225,7 +225,7 @@ def resolve_context_limit(
     return max(1024, min(MAX_FALLBACK_CONTEXT_LENGTH, ctx))
 
 
-REASONING_EFFORT_LEVELS = ("off", "low", "medium", "high", "xhigh")
+REASONING_EFFORT_LEVELS = ("off", "minimal", "low", "medium", "high", "xhigh", "max")
 
 
 def normalize_reasoning_effort(

@@ -91,6 +91,7 @@ _discovered_models_cache: dict[str, list[str]] = {}
 _discovered_max_ctx_cache: dict[str, int] = {}
 _discovered_model_max_ctx: dict[str, dict[str, int]] = {}
 _discovered_thinking_mode_cache: dict[str, str] = {}
+_discovered_thinking_levels_cache: dict[str, list[str]] = {}
 _discovered_model_thinking_cache: dict[str, dict[str, str]] = {}
 
 
@@ -186,12 +187,39 @@ def _resolve_model_name(cfg: dict[str, Any]) -> str:
     return "default"
 
 
+_DEFAULT_EFFORT_LEVELS: list[str] = ["off", "low", "medium", "high", "xhigh"]
+_CANONICAL_EFFORT_ORDER: list[str] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
+
 _THINKING_HEADROOM: dict[str, int] = {
+    "minimal": 512,
     "low": 1024,
     "medium": 2048,
     "high": 4096,
     "xhigh": 8192,
+    "max": 8192,
 }
+
+
+def _resolve_supported_effort(
+    effort: str,
+    active_url: str,
+    model_id: str | None = None,
+) -> str:
+    """Coerce an effort level to the closest supported level cached for active_url or inferred from model_id."""
+    if effort == "off":
+        return "off"
+    levels = _discovered_thinking_levels_cache.get(active_url.rstrip("/"))
+    if not levels and model_id:
+        inferred_mode = _infer_thinking_mode_from_model(model_id)
+        levels = _infer_thinking_levels_from_model(model_id, inferred_mode)
+    if not levels or effort in levels:
+        return effort
+    non_off = [lvl for lvl in levels if lvl != "off"]
+    if not non_off:
+        return "off"
+    order_idx = {lvl: i for i, lvl in enumerate(_CANONICAL_EFFORT_ORDER)}
+    target_idx = order_idx.get(effort, order_idx["medium"])
+    return min(non_off, key=lambda lvl: (abs(order_idx.get(lvl, target_idx) - target_idx), order_idx.get(lvl, 999)))
 
 
 def _effective_upstream_max_tokens(
@@ -227,7 +255,7 @@ def _build_chat_payload(
     available_context_tokens: int | None = None,
 ) -> dict[str, Any]:
     effort = (reasoning_effort or ("medium" if enable_thinking else "off")).strip().lower()
-    if effort not in ("off", "low", "medium", "high", "xhigh"):
+    if effort not in _CANONICAL_EFFORT_ORDER:
         effort = "medium" if enable_thinking else "off"
     thinking_on = effort != "off"
     payload: dict[str, Any] = {
@@ -320,6 +348,8 @@ def _infer_thinking_mode_from_model(
         "gemini-2.5",
         "gemini-3",
         "gemini-4",
+        "qwen4",
+        "qwen-4",
     )
     if any(m in mid for m in effort_markers):
         return "effort"
@@ -340,12 +370,27 @@ def _infer_thinking_mode_from_model(
     return "none"
 
 
-def _probe_llama_props(active_url: str, api_key: str) -> tuple[int | None, str | None]:
-    """Query llama.cpp /props (and fallback /slots) for context limit and thinking mode."""
+def _infer_thinking_levels_from_model(model_id: str | None, thinking_mode: str) -> list[str]:
+    """Infer supported reasoning effort levels for non-llama.cpp / cloud models."""
+    if thinking_mode == "toggle":
+        return ["off", "on"]
+    if thinking_mode != "effort":
+        return []
+    mid = str(model_id or "").strip().lower()
+    if "qwen4" in mid or "qwen-4" in mid:
+        return ["off", "low", "high", "xhigh"]
+    if any(m in mid for m in ("o1", "o3", "o4")):
+        return ["off", "low", "medium", "high"]
+    return list(_DEFAULT_EFFORT_LEVELS)
+
+
+def _probe_llama_props(active_url: str, api_key: str) -> tuple[int | None, str | None, list[str] | None]:
+    """Query llama.cpp /props (and fallback /slots) for context limit, thinking mode, and supported effort levels."""
     base = active_url.rstrip("/")
     headers = _llm_headers(api_key)
     found_ctx: int | None = None
     found_thinking: str | None = None
+    found_levels: list[str] | None = None
     for path in ("/props", "/slots"):
         try:
             req = urllib.request.Request(f"{base}{path}", headers=headers, method="GET")
@@ -365,6 +410,23 @@ def _probe_llama_props(active_url: str, api_key: str) -> tuple[int | None, str |
                 tmpl = str(data.get("chat_template") or "")
                 if isinstance(caps, dict) and caps.get("supports_reasoning_effort"):
                     found_thinking = "effort"
+                    raw_levels = caps.get("reasoning_effort_levels")
+                    raw_rejected = caps.get("reasoning_effort_rejected")
+                    if isinstance(raw_levels, list) and raw_levels:
+                        seen: set[str] = set()
+                        parsed_levels: list[str] = []
+                        for item in raw_levels:
+                            lvl = str(item or "").strip().lower()
+                            if lvl and lvl not in ("off", "none") and lvl not in seen:
+                                seen.add(lvl)
+                                parsed_levels.append(lvl)
+                        found_levels = ["off"] + parsed_levels if parsed_levels else list(_DEFAULT_EFFORT_LEVELS)
+                    elif isinstance(raw_rejected, list):
+                        rejected = {str(x or "").strip().lower() for x in raw_rejected}
+                        filtered = [lvl for lvl in _DEFAULT_EFFORT_LEVELS[1:] if lvl not in rejected]
+                        found_levels = ["off"] + (filtered or _DEFAULT_EFFORT_LEVELS[1:])
+                    else:
+                        found_levels = list(_DEFAULT_EFFORT_LEVELS)
                 elif "enable_thinking" in tmpl:
                     found_thinking = "toggle"
                 elif caps is not None or tmpl:
@@ -378,12 +440,16 @@ def _probe_llama_props(active_url: str, api_key: str) -> tuple[int | None, str |
             break
     if found_thinking is not None:
         _discovered_thinking_mode_cache[base] = found_thinking
-    return found_ctx, found_thinking
+        if found_thinking == "effort" and found_levels is not None:
+            _discovered_thinking_levels_cache[base] = found_levels
+        else:
+            _discovered_thinking_levels_cache.pop(base, None)
+    return found_ctx, found_thinking, found_levels
 
 
 def _probe_llama_max_context(active_url: str, api_key: str) -> int | None:
     """Query llama.cpp /props (and fallback /slots) for the active slot context limit."""
-    ctx, _ = _probe_llama_props(active_url, api_key)
+    ctx, _, _ = _probe_llama_props(active_url, api_key)
     return ctx
 
 
@@ -484,6 +550,7 @@ def check_llm_status() -> dict[str, Any]:
         "max_context": None,
         "max_context_source": None,
         "thinking_mode": "none",
+        "thinking_levels": [],
         "detail": "Server not reachable",
         "process_running": _is_managed_proc_alive(),
         "config": public_endpoint_config(cfg),
@@ -562,8 +629,9 @@ def check_llm_status() -> dict[str, Any]:
     if status_info["state"] == "ready":
         active_model = str(status_info.get("model") or "").strip()
         llama_thinking: str | None = None
+        llama_levels: list[str] | None = None
         if probe_health or active_url in _detected_llama_urls:
-            llama_ctx, llama_thinking = _probe_llama_props(active_url, api_key)
+            llama_ctx, llama_thinking, llama_levels = _probe_llama_props(active_url, api_key)
             if llama_ctx is not None:
                 status_info["max_context"] = llama_ctx
                 status_info["max_context_source"] = "llama.cpp"
@@ -580,10 +648,23 @@ def check_llm_status() -> dict[str, Any]:
                 status_info["thinking_mode"] = tmap[active_model]
             else:
                 status_info["thinking_mode"] = _infer_thinking_mode_from_model(active_model)
+        if status_info["thinking_mode"] == "effort":
+            resolved_levels = (
+                list(llama_levels)
+                if llama_levels
+                else _infer_thinking_levels_from_model(active_model, "effort")
+            )
+            status_info["thinking_levels"] = resolved_levels
+            _discovered_thinking_levels_cache[active_url] = resolved_levels
+        elif status_info["thinking_mode"] == "toggle":
+            status_info["thinking_levels"] = ["off", "on"]
+        else:
+            status_info["thinking_levels"] = []
     else:
         _discovered_max_ctx_cache.pop(active_url, None)
         _discovered_model_max_ctx.pop(active_url, None)
         _discovered_thinking_mode_cache.pop(active_url, None)
+        _discovered_thinking_levels_cache.pop(active_url, None)
         _discovered_model_thinking_cache.pop(active_url, None)
 
     return status_info
@@ -1750,8 +1831,9 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
         req_path = (parsed.path or "/v1/chat/completions") + (f"?{parsed.query}" if parsed.query else "")
 
         effort = (settings.reasoning_effort or ("medium" if settings.enable_thinking else "off")).strip().lower()
-        if effort not in ("off", "low", "medium", "high", "xhigh"):
+        if effort not in _CANONICAL_EFFORT_ORDER:
             effort = "medium" if settings.enable_thinking else "off"
+        effort = _resolve_supported_effort(effort, active_url, model_id=_resolve_model_name(cfg))
         thinking_on = effort != "off"
 
         is_continue = (
@@ -1903,8 +1985,8 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                 repeat_penalty=settings.repeat_penalty,
                 presence_penalty=settings.presence_penalty,
                 frequency_penalty=settings.frequency_penalty,
-                enable_thinking=settings.enable_thinking,
-                reasoning_effort=settings.reasoning_effort,
+                enable_thinking=thinking_on,
+                reasoning_effort=effort,
             )
             ok, _, client_disconnected = _stream_llm_turn(turn1_payload, thinking_only=True)
             if client_disconnected:

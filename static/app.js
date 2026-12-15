@@ -8,6 +8,7 @@
     llmMaxContext: null,
     llmMaxContextSource: null,
     llmThinkingMode: "none",
+    llmThinkingLevels: ["off", "low", "medium", "high", "xhigh"],
     currentStory: null,
     mode: "do",
     isGenerating: false,
@@ -158,6 +159,7 @@
     settingEffortBadge: document.getElementById("setting-effort-badge"),
     settingEffortFill: document.getElementById("setting-effort-fill"),
     settingEffortDesc: document.getElementById("setting-effort-desc"),
+    effortStopsContainer: document.querySelector("#setting-effort-control .effort-stops"),
     effortStops: Array.from(document.querySelectorAll(".effort-stop")),
     settingThinkingLimitControl: document.getElementById("setting-thinking-limit-control"),
     settingThinkingLimitSlider: document.getElementById("setting-thinking-limit-slider"),
@@ -2924,43 +2926,145 @@
 
   let epClearKeyFlag = false;
 
-  const REASONING_EFFORTS = [
-    {
-      key: "off",
+  const DEFAULT_EFFORT_KEYS = ["off", "low", "medium", "high", "xhigh"];
+  const CANONICAL_EFFORT_ORDER = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+  const EFFORT_META = {
+    off: {
+      label: "Off",
       desc: "No reasoning tokens; fastest response and natural prose",
     },
-    {
-      key: "low",
+    minimal: {
+      label: "Minimal",
+      desc: "Minimal reasoning tokens; very fast with light checks",
+    },
+    low: {
+      label: "Low",
       desc: "Light reasoning for quick consistency checks",
     },
-    {
-      key: "medium",
+    medium: {
+      label: "Medium",
       desc: "Balanced speed and reasoning quality for most tasks",
     },
-    {
-      key: "high",
+    high: {
+      label: "High",
       desc: "Deeper reasoning for complex scenes and strict rules",
     },
-    {
-      key: "xhigh",
+    xhigh: {
+      label: "XHigh",
       desc: "Maximum reasoning depth; slower turns",
     },
-  ];
+    max: {
+      label: "Max",
+      desc: "Maximum reasoning depth; slowest turns",
+    },
+  };
+
+  function getActiveReasoningEfforts() {
+    const keys =
+      state.llmThinkingMode === "effort" &&
+      Array.isArray(state.llmThinkingLevels) &&
+      state.llmThinkingLevels.length > 0
+        ? state.llmThinkingLevels
+        : DEFAULT_EFFORT_KEYS;
+    const seen = new Set();
+    const out = [];
+    for (const raw of keys) {
+      const key = String(raw || "").trim().toLowerCase();
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      const meta = EFFORT_META[key];
+      out.push({
+        key,
+        label: meta?.label || key,
+        desc: meta?.desc || `Reasoning effort: ${key}`,
+      });
+    }
+    if (!out.some((e) => e.key === "off")) {
+      out.unshift({ key: "off", ...EFFORT_META.off });
+    }
+    return out;
+  }
+
+  function resolveNearestEffort(effortKey, efforts = getActiveReasoningEfforts()) {
+    const key = String(effortKey || "off").trim().toLowerCase();
+    if (efforts.some((e) => e.key === key)) return key;
+    if (key === "off") return "off";
+    const nonOff = efforts.filter((e) => e.key !== "off");
+    if (nonOff.length === 0) return "off";
+    const targetRank = CANONICAL_EFFORT_ORDER.indexOf(key);
+    const targetIdx = targetRank >= 0 ? targetRank : CANONICAL_EFFORT_ORDER.indexOf("medium");
+    let best = nonOff[0].key;
+    let bestDist = Infinity;
+    let bestRank = Infinity;
+    for (const item of nonOff) {
+      const r = CANONICAL_EFFORT_ORDER.indexOf(item.key);
+      const rank = r >= 0 ? r : targetIdx;
+      const dist = Math.abs(rank - targetIdx);
+      if (dist < bestDist || (dist === bestDist && rank < bestRank)) {
+        best = item.key;
+        bestDist = dist;
+        bestRank = rank;
+      }
+    }
+    return best;
+  }
 
   function normalizeReasoningEffort(effort, enableThinking = false) {
     if (typeof effort === "string") {
       const norm = effort.trim().toLowerCase();
-      if (REASONING_EFFORTS.some((e) => e.key === norm)) return norm;
+      if (CANONICAL_EFFORT_ORDER.includes(norm)) return norm;
     }
-    return enableThinking ? "medium" : "off";
+    if (enableThinking) {
+      const efforts = getActiveReasoningEfforts();
+      if (efforts.some((e) => e.key === "medium")) return "medium";
+      const firstOn = efforts.find((e) => e.key !== "off");
+      return firstOn ? firstOn.key : "low";
+    }
+    return "off";
+  }
+
+  function renderEffortStops() {
+    const efforts = getActiveReasoningEfforts();
+    if (els.settingReasoningEffort) {
+      els.settingReasoningEffort.min = "0";
+      els.settingReasoningEffort.max = String(Math.max(1, efforts.length - 1));
+    }
+    if (!els.effortStopsContainer) return;
+    els.effortStopsContainer.innerHTML = "";
+    const created = [];
+    efforts.forEach((item, idx) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "effort-stop";
+      btn.dataset.effort = item.key;
+      btn.dataset.idx = String(idx);
+
+      const dot = document.createElement("span");
+      dot.className = "effort-dot";
+      const lbl = document.createElement("span");
+      lbl.className = "effort-stop-label";
+      lbl.textContent = item.key;
+
+      btn.append(dot, lbl);
+      btn.addEventListener("click", () => {
+        syncReasoningEffortUI(item.key);
+        persistAiSettingsOnly().catch((err) => showError(err.message));
+      });
+      els.effortStopsContainer.appendChild(btn);
+      created.push(btn);
+    });
+    els.effortStops = created;
   }
 
   function syncReasoningEffortUI(effortKey) {
+    const efforts = getActiveReasoningEfforts();
+    const resolved = resolveNearestEffort(effortKey, efforts);
     const idx = Math.max(
       0,
-      REASONING_EFFORTS.findIndex((e) => e.key === effortKey)
+      efforts.findIndex((e) => e.key === resolved)
     );
-    const item = REASONING_EFFORTS[idx];
+    const item = efforts[idx];
+
     if (els.settingThinking) {
       els.settingThinking.checked = idx > 0;
     }
@@ -2971,7 +3075,8 @@
       els.settingEffortBadge.textContent = item.key;
     }
     if (els.settingEffortFill) {
-      const pct = (idx / (REASONING_EFFORTS.length - 1)) * 100;
+      const denom = Math.max(1, efforts.length - 1);
+      const pct = (idx / denom) * 100;
       els.settingEffortFill.style.width = `${pct}%`;
     }
     if (els.settingEffortDesc) {
@@ -3109,6 +3214,8 @@
   }
 
   function readAiSettingsFromForm() {
+    const efforts = getActiveReasoningEfforts();
+    const effortIdx = Number(els.settingReasoningEffort?.value || 0);
     return {
       temperature: numInputVal(els.settingTemp, 0.85),
       max_tokens: numInputVal(els.settingMaxTokens, 320),
@@ -3122,9 +3229,8 @@
       memory_bank_enabled: els.settingMemoryBank.checked,
       raw_model_output: els.settingRawOutput.checked,
       follow_latest_text: els.settingFollowLatest.checked,
-      reasoning_effort:
-        REASONING_EFFORTS[Number(els.settingReasoningEffort?.value || 0)]?.key || "off",
-      enable_thinking: Number(els.settingReasoningEffort?.value || 0) > 0,
+      reasoning_effort: efforts[effortIdx]?.key || "off",
+      enable_thinking: effortIdx > 0,
       thinking_max_tokens: parseThinkingLimit(els.settingThinkingLimit?.value),
     };
   }
@@ -3283,9 +3389,29 @@
     const reportedThinkingMode = ["toggle", "effort", "none"].includes(info.thinking_mode)
       ? info.thinking_mode
       : "none";
-    if (state.llmThinkingMode !== reportedThinkingMode) {
+    const reportedThinkingLevels =
+      reportedThinkingMode === "effort" && Array.isArray(info.thinking_levels) && info.thinking_levels.length > 0
+        ? info.thinking_levels.map((x) => String(x || "").trim().toLowerCase()).filter(Boolean)
+        : reportedThinkingMode === "effort"
+          ? [...DEFAULT_EFFORT_KEYS]
+          : [];
+    const thinkingLevelsChanged =
+      JSON.stringify(state.llmThinkingLevels) !== JSON.stringify(reportedThinkingLevels);
+    const thinkingModeChanged = state.llmThinkingMode !== reportedThinkingMode;
+    if (thinkingModeChanged || thinkingLevelsChanged) {
       state.llmThinkingMode = reportedThinkingMode;
+      state.llmThinkingLevels = reportedThinkingLevels;
       renderThinkingControlVisibility();
+      if (reportedThinkingMode === "effort") {
+        renderEffortStops();
+        const curEffort = state.currentStory?.settings
+          ? normalizeReasoningEffort(
+              state.currentStory.settings.reasoning_effort,
+              state.currentStory.settings.enable_thinking
+            )
+          : getActiveReasoningEfforts()[Number(els.settingReasoningEffort?.value || 0)]?.key || "off";
+        syncReasoningEffortUI(curEffort);
+      }
     }
     let statusClass = "offline";
     let statusTitle = info.detail ? `LLM Offline (${info.detail})` : "LLM Offline";
@@ -3364,10 +3490,15 @@
       if (llmState !== "ready") {
         els.epInfoThinking.textContent = "—";
       } else if (info.thinking_mode === "effort") {
-        for (const lvl of ["Off", "Low", "Medium", "High", "XHigh"]) {
+        const levels =
+          Array.isArray(info.thinking_levels) && info.thinking_levels.length > 0
+            ? info.thinking_levels
+            : DEFAULT_EFFORT_KEYS;
+        for (const rawLvl of levels) {
+          const key = String(rawLvl || "").trim().toLowerCase();
           const pill = document.createElement("span");
           pill.className = "ep-thinking-pill";
-          pill.textContent = lvl;
+          pill.textContent = EFFORT_META[key]?.label || rawLvl;
           els.epInfoThinking.appendChild(pill);
         }
       } else if (info.thinking_mode === "toggle") {
@@ -4335,19 +4466,14 @@
 
     if (els.settingReasoningEffort) {
       els.settingReasoningEffort.addEventListener("input", () => {
+        const efforts = getActiveReasoningEfforts();
         const idx = Number(els.settingReasoningEffort.value);
-        const item = REASONING_EFFORTS[idx] || REASONING_EFFORTS[0];
+        const item = efforts[idx] || efforts[0];
         syncReasoningEffortUI(item.key);
       });
     }
 
-    els.effortStops.forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const key = btn.dataset.effort || "off";
-        syncReasoningEffortUI(key);
-        persistAiSettingsOnly().catch((err) => showError(err.message));
-      });
-    });
+    renderEffortStops();
 
     els.settingsPaneAi.querySelectorAll("input").forEach((inp) => {
       inp.addEventListener("change", () => {
