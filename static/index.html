@@ -538,6 +538,33 @@
                   </div>
                   <p id="setting-effort-desc" class="effort-desc">No reasoning tokens; fastest response and natural prose</p>
                 </div>
+                <div class="thinking-limit-control hidden" id="setting-thinking-limit-control">
+                  <div class="context-label-row">
+                    <label class="field-label" for="setting-thinking-limit">Thinking Limit</label>
+                    <span id="setting-thinking-limit-label" class="context-max-label">Unlimited (∞)</span>
+                  </div>
+                  <div class="context-slider-row">
+                    <input
+                      id="setting-thinking-limit-slider"
+                      class="context-slider"
+                      type="range"
+                      min="128"
+                      max="16512"
+                      step="128"
+                      value="16512"
+                      aria-label="Thinking Limit slider"
+                    />
+                    <input
+                      id="setting-thinking-limit"
+                      class="context-number-input"
+                      type="text"
+                      inputmode="numeric"
+                      value="∞"
+                      placeholder="∞"
+                      aria-label="Thinking Limit tokens"
+                    />
+                  </div>
+                </div>
               </div>
             </div>
           </div>

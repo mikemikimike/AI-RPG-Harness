@@ -180,7 +180,7 @@ Click the mode pill at the bottom-left (or use keyboard shortcuts) to choose how
 - **Quick dismiss (`Escape`):** Press `Escape` anytime to close open modals, the Settings drawer, the **Retry with changes** bar, inline segment editing, or the selected message action bar.
 - **⚙ Settings (auto-saved):**
   - **Adventure tab:** Manage **Plot** (*AI Instructions*, *Story Summary* + *Auto-Summarize*, *Plot Essentials*, *Author's Note*, *Third Person*), **Cards**, **Scripts** (built-in, reusable, and community scripts + console log), and **Details** (title, description, tags, and **`.zip` backup**).
-  - **AI Settings tab:** Tune **Context Length** (slider + number input), **Response Length**, **Temperature**, **Top P / Top K**, penalties, **Auto Summarization**, **Memory Bank**, **Raw Model Output**, **Follow latest text**, and model-aware **Thinking / Reasoning** controls. Changes save immediately and carry over as defaults for future adventures.
+  - **AI Settings tab:** Tune **Context Length** (slider + number input), **Response Length**, **Temperature**, **Top P / Top K**, penalties, **Auto Summarization**, **Memory Bank**, **Raw Model Output**, **Follow latest text**, and model-aware **Thinking / Reasoning** controls plus an adjustable **Thinking Limit** slider (defaulting to `∞` / unlimited). Changes save immediately and carry over as defaults for future adventures.
 
 ---
 

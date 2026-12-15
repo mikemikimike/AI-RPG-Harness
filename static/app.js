@@ -159,6 +159,10 @@
     settingEffortFill: document.getElementById("setting-effort-fill"),
     settingEffortDesc: document.getElementById("setting-effort-desc"),
     effortStops: Array.from(document.querySelectorAll(".effort-stop")),
+    settingThinkingLimitControl: document.getElementById("setting-thinking-limit-control"),
+    settingThinkingLimitSlider: document.getElementById("setting-thinking-limit-slider"),
+    settingThinkingLimit: document.getElementById("setting-thinking-limit"),
+    settingThinkingLimitLabel: document.getElementById("setting-thinking-limit-label"),
     settingsSaveStatus: document.getElementById("settings-save-status"),
 
     btnContext: document.getElementById("btn-context"),
@@ -887,6 +891,7 @@
       s.settings?.enable_thinking
     );
     syncReasoningEffortUI(effort);
+    syncThinkingLimitControls(s.settings?.thinking_max_tokens ?? null, true);
   }
 
   async function cycleRetryVariant(dir, variantIdx = null) {
@@ -2986,9 +2991,55 @@
     if (els.settingEffortControl) {
       els.settingEffortControl.classList.toggle("hidden", mode !== "effort");
     }
+    if (els.settingThinkingLimitControl) {
+      els.settingThinkingLimitControl.classList.toggle("hidden", mode === "none");
+    }
   }
 
   const DEFAULT_MAX_CONTEXT_LENGTH = 131072;
+  const THINKING_LIMIT_MIN = 128;
+  const THINKING_LIMIT_STEP = 128;
+  const THINKING_LIMIT_MAX_FINITE = 16384;
+  const THINKING_LIMIT_INF_SENTINEL = THINKING_LIMIT_MAX_FINITE + THINKING_LIMIT_STEP;
+
+  function parseThinkingLimit(rawVal) {
+    if (rawVal === null || rawVal === undefined || typeof rawVal === "boolean") {
+      return null;
+    }
+    const str = String(rawVal).trim().toLowerCase();
+    if (!str || ["inf", "infinity", "∞", "unlimited", "none", "null"].includes(str)) {
+      return null;
+    }
+    const num = Number(str);
+    if (!Number.isFinite(num) || num <= 0) {
+      return null;
+    }
+    return Math.max(64, Math.min(2000000, Math.round(num)));
+  }
+
+  function syncThinkingLimitControls(rawVal = undefined, forceInput = false) {
+    const val =
+      rawVal !== undefined
+        ? parseThinkingLimit(rawVal)
+        : parseThinkingLimit(els.settingThinkingLimit?.value);
+    if (els.settingThinkingLimitSlider) {
+      els.settingThinkingLimitSlider.value =
+        val === null
+          ? String(THINKING_LIMIT_INF_SENTINEL)
+          : String(Math.max(THINKING_LIMIT_MIN, Math.min(THINKING_LIMIT_MAX_FINITE, val)));
+    }
+    if (
+      els.settingThinkingLimit &&
+      (forceInput || document.activeElement !== els.settingThinkingLimit)
+    ) {
+      els.settingThinkingLimit.value = val === null ? "∞" : String(val);
+    }
+    if (els.settingThinkingLimitLabel) {
+      els.settingThinkingLimitLabel.textContent =
+        val === null ? "Unlimited (∞)" : `${val.toLocaleString()} tokens`;
+    }
+    return val;
+  }
 
   function getContextMaxLimit() {
     if (
@@ -3074,6 +3125,7 @@
       reasoning_effort:
         REASONING_EFFORTS[Number(els.settingReasoningEffort?.value || 0)]?.key || "off",
       enable_thinking: Number(els.settingReasoningEffort?.value || 0) > 0,
+      thinking_max_tokens: parseThinkingLimit(els.settingThinkingLimit?.value),
     };
   }
 
@@ -4254,6 +4306,25 @@
       };
       els.settingContextLength.addEventListener("change", clampInputField);
       els.settingContextLength.addEventListener("blur", clampInputField);
+    }
+
+    if (els.settingThinkingLimitSlider) {
+      els.settingThinkingLimitSlider.addEventListener("input", () => {
+        const raw = Number(els.settingThinkingLimitSlider.value);
+        const val = raw >= THINKING_LIMIT_INF_SENTINEL ? null : raw;
+        syncThinkingLimitControls(val, true);
+      });
+    }
+
+    if (els.settingThinkingLimit) {
+      els.settingThinkingLimit.addEventListener("input", () => {
+        syncThinkingLimitControls(els.settingThinkingLimit.value, false);
+      });
+      const normalizeThinkingLimitInput = () => {
+        syncThinkingLimitControls(els.settingThinkingLimit.value, true);
+      };
+      els.settingThinkingLimit.addEventListener("change", normalizeThinkingLimitInput);
+      els.settingThinkingLimit.addEventListener("blur", normalizeThinkingLimitInput);
     }
 
     if (els.settingThinking) {

@@ -241,6 +241,23 @@ def normalize_reasoning_effort(
     return "off"
 
 
+def _normalize_thinking_max_tokens(raw: Any) -> int | None:
+    """Parse an optional thinking token limit; None means unlimited (∞)."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, str):
+        s = raw.strip().lower()
+        if s in ("", "inf", "infinity", "∞", "unlimited", "none", "null"):
+            return None
+    try:
+        val = int(float(raw))
+    except (TypeError, ValueError):
+        return None
+    if val <= 0:
+        return None
+    return max(64, min(MAX_FALLBACK_CONTEXT_LENGTH, val))
+
+
 @dataclass
 class StorySettings:
     temperature: float = 0.85
@@ -253,6 +270,7 @@ class StorySettings:
     context_length: int = 16384
     reasoning_effort: str = "off"
     enable_thinking: bool = False
+    thinking_max_tokens: int | None = None
     auto_summarize: bool = False
     memory_bank_enabled: bool = False
     raw_model_output: bool = False
@@ -280,6 +298,7 @@ class StorySettings:
             context_length=ctx_len,
             reasoning_effort=effort,
             enable_thinking=(effort != "off"),
+            thinking_max_tokens=_normalize_thinking_max_tokens(data.get("thinking_max_tokens")),
             auto_summarize=bool(data.get("auto_summarize")),
             memory_bank_enabled=bool(data.get("memory_bank_enabled")),
             raw_model_output=bool(data.get("raw_model_output")),

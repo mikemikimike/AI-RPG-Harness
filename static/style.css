@@ -450,8 +450,8 @@ button:disabled {
   cursor: pointer;
 }
 
-.drawer .context-slider-row input[type="number"].context-number-input,
-.context-slider-row input[type="number"].context-number-input {
+.drawer .context-slider-row input.context-number-input,
+.context-slider-row input.context-number-input {
   flex: 0 0 96px;
   width: 96px;
   min-width: 0;
@@ -459,7 +459,8 @@ button:disabled {
 }
 
 /* Reasoning / Thinking Effort Stepped Slider */
-.effort-control {
+.effort-control,
+.thinking-limit-control {
   display: flex;
   flex-direction: column;
   gap: 6px;
