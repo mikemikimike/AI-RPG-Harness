@@ -68,18 +68,21 @@
                 </button>
               </div>
               <div class="home-actions">
-                <button type="button" id="btn-home-import-scenario" class="secondary-btn">
-                  📥 Import
+                <button type="button" id="btn-home-import-scenario" class="secondary-btn home-sq-btn" title="Import" aria-label="Import">
+                  <svg class="home-svg-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
                 </button>
-                <button type="button" id="btn-home-create-scenario" class="primary-btn">
-                  + Create Scenario
+                <button type="button" id="btn-home-create-scenario" class="primary-btn home-create-btn">
+                  <svg class="home-svg-icon" viewBox="0 0 24 24" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+                  Create
                 </button>
               </div>
             </div>
 
             <div class="home-controls-row">
               <div class="home-search-bar">
-                <span class="home-search-icon" aria-hidden="true">🔍</span>
+                <span class="home-search-icon" aria-hidden="true">
+                  <svg class="home-svg-icon" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+                </span>
                 <input
                   id="home-search-input"
                   type="search"
@@ -99,22 +102,28 @@
                 </button>
               </div>
               <div class="home-controls-actions">
-                <select id="home-sort-select" class="home-sort-select" aria-label="Sort by">
-                  <option value="newest">Sort: Newest</option>
-                  <option value="oldest">Sort: Oldest</option>
-                  <option value="name">Sort: Name (A–Z)</option>
-                  <option value="segments_desc" data-adventures-only="1">Sort: Most Segments</option>
-                  <option value="segments_asc" data-adventures-only="1">Sort: Fewest Segments</option>
-                </select>
+                <div class="home-sort-wrap home-sq-btn" title="Sort">
+                  <svg class="home-svg-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m3 16 4 4 4-4"/><path d="M7 20V4"/><path d="m21 8-4-4-4 4"/><path d="M17 4v16"/></svg>
+                  <select id="home-sort-select" class="home-sort-select" aria-label="Sort by">
+                    <option value="newest">Sort: Newest</option>
+                    <option value="oldest">Sort: Oldest</option>
+                    <option value="name">Sort: Name (A–Z)</option>
+                    <option value="segments_desc" data-adventures-only="1">Sort: Most Segments</option>
+                    <option value="segments_asc" data-adventures-only="1">Sort: Fewest Segments</option>
+                  </select>
+                </div>
                 <div id="home-tag-filter-wrap" class="home-tag-filter-wrap hidden">
                   <button
                     type="button"
                     id="btn-home-tag-filter"
-                    class="home-filter-btn"
+                    class="home-filter-btn home-sq-btn"
+                    title="Filter by tags"
+                    aria-label="Filter by tags"
                     aria-expanded="false"
                     aria-haspopup="true"
                   >
-                    🏷 Tags
+                    <svg class="home-svg-icon home-tag-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2H2v10l9.29 9.29c.94.94 2.48.94 3.42 0l6.58-6.58c.94-.94.94-2.48 0-3.42L12 2Z"/><path d="M7 7h.01"/></svg>
+                    <span class="home-filter-dot hidden" aria-hidden="true"></span>
                   </button>
                   <div id="home-tag-popover" class="home-tag-popover hidden" role="dialog" aria-label="Filter by tags">
                     <div class="home-tag-popover-head">
@@ -219,6 +228,33 @@
               />
               <button type="button" id="btn-submit-retry-changes" class="primary-btn">Apply &amp; Retry</button>
               <button type="button" id="btn-cancel-retry-changes" class="secondary-btn">Cancel</button>
+            </div>
+
+            <div id="chat-setup-bar" class="chat-setup-bar hidden">
+              <div class="chat-setup-bar-left">
+                <button type="button" id="btn-chat-setup-back" class="ghost-btn small-btn hidden">← Back</button>
+                <button type="button" id="btn-chat-setup-cancel" class="ghost-btn small-btn">Cancel</button>
+              </div>
+              <div class="play-setup-script-pills" role="group" aria-label="Optional Scripts">
+                <button
+                  type="button"
+                  id="btn-chat-setup-inner-self"
+                  class="script-toggle-pill"
+                  aria-pressed="false"
+                  title="Enable Inner Self (NPC memory, goals &amp; self-reflection)"
+                >
+                  🎭 Inner Self
+                </button>
+                <button
+                  type="button"
+                  id="btn-chat-setup-auto-cards"
+                  class="script-toggle-pill"
+                  aria-pressed="false"
+                  title="Enable Auto-Cards (auto-create &amp; update Story Cards)"
+                >
+                  ✨ Auto-Cards
+                </button>
+              </div>
             </div>
 
             <div class="input-row">

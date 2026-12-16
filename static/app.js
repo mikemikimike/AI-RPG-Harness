@@ -23,6 +23,7 @@
     editingScenarioBuiltinScript: { enabled: true, library: "", input: "", context: "", output: "" },
     editingScenarioAttachedScripts: [],
     playSetup: null,
+    chatSetup: null,
     previewScenario: null,
     scriptEditor: null,
     activeView: "home",
@@ -215,6 +216,13 @@
     btnBackPlaySetup: document.getElementById("btn-back-play-setup"),
     btnNextPlaySetup: document.getElementById("btn-next-play-setup"),
     btnConfirmPlaySetup: document.getElementById("btn-confirm-play-setup"),
+    composer: document.querySelector(".composer"),
+    composerTop: document.querySelector(".composer-top"),
+    chatSetupBar: document.getElementById("chat-setup-bar"),
+    btnChatSetupBack: document.getElementById("btn-chat-setup-back"),
+    btnChatSetupCancel: document.getElementById("btn-chat-setup-cancel"),
+    btnChatSetupInnerSelf: document.getElementById("btn-chat-setup-inner-self"),
+    btnChatSetupAutoCards: document.getElementById("btn-chat-setup-auto-cards"),
 
     storyFeed: document.getElementById("story-feed"),
     scriptMessageBanner: document.getElementById("script-message-banner"),
@@ -299,7 +307,9 @@
     els.modeBtns.forEach((btn) => {
       btn.classList.toggle("active", btn.dataset.mode === state.mode);
     });
-    els.playerInput.placeholder = MODE_META[state.mode].placeholder;
+    if (!state.chatSetup) {
+      els.playerInput.placeholder = MODE_META[state.mode].placeholder;
+    }
     updateControlsState();
   }
 
@@ -331,6 +341,21 @@
     const hasRedoStack = (state.currentStory?.redo_stack || []).length > 0;
 
     const hasInput = Boolean(els.playerInput.value.trim());
+
+    if (state.chatSetup) {
+      const starting = Boolean(state.chatSetup.starting);
+      els.btnSend.textContent = starting ? "Starting..." : "Send";
+      els.btnSend.classList.remove("danger");
+      els.btnSend.disabled = starting || !hasInput;
+      els.btnAddOnly.disabled = true;
+      els.btnUndo.disabled = true;
+      els.btnRedo.disabled = true;
+      els.btnRetry.disabled = true;
+      els.btnRetryChanges.disabled = true;
+      els.btnContinue.disabled = true;
+      els.btnErase.disabled = true;
+      return;
+    }
 
     els.btnSend.textContent = genBusy ? "Stop" : "Send";
     els.btnSend.classList.toggle("danger", genBusy);
@@ -1346,21 +1371,38 @@
   }
 
   function setActiveView(view) {
-    const isPlay = view === "play" && Boolean(state.currentStory);
+    const isChatSetup = view === "play" && !state.currentStory && Boolean(state.chatSetup);
+    const isPlay = view === "play" && (Boolean(state.currentStory) || isChatSetup);
     state.activeView = isPlay ? "play" : "home";
     els.homeView.classList.toggle("hidden", isPlay);
     els.stageView.classList.toggle("hidden", !isPlay);
-    els.llmPill.classList.toggle("hidden", !isPlay);
+    els.llmPill.classList.toggle("hidden", !isPlay || isChatSetup);
     els.btnHome.classList.toggle("hidden", !isPlay);
     els.homeBrand.classList.toggle("hidden", isPlay);
     els.storyTitle.classList.toggle("hidden", !isPlay);
     els.btnEndpoint.classList.toggle("hidden", isPlay);
-    els.btnUndo.classList.toggle("hidden", !isPlay);
-    els.btnRedo.classList.toggle("hidden", !isPlay);
-    els.btnContext.classList.toggle("hidden", !isPlay);
-    els.btnSettings.classList.toggle("hidden", !isPlay);
-    if (!isPlay) {
+    els.btnUndo.classList.toggle("hidden", !isPlay || isChatSetup);
+    els.btnRedo.classList.toggle("hidden", !isPlay || isChatSetup);
+    els.btnContext.classList.toggle("hidden", !isPlay || isChatSetup);
+    els.btnSettings.classList.toggle("hidden", !isPlay || isChatSetup);
+    if (!isPlay || isChatSetup) {
       els.drawerSettings.classList.add("hidden");
+    }
+    if (els.composer) {
+      els.composer.classList.toggle("hidden", isChatSetup);
+    }
+    if (els.composerTop) {
+      els.composerTop.classList.toggle("hidden", isChatSetup);
+    }
+    if (els.btnAddOnly) {
+      els.btnAddOnly.classList.toggle("hidden", isChatSetup);
+    }
+    if (els.chatSetupBar) {
+      els.chatSetupBar.classList.toggle("hidden", !isChatSetup);
+    }
+    els.storyTitle.readOnly = isChatSetup;
+    if (isChatSetup && state.chatSetup) {
+      els.storyTitle.value = state.chatSetup.scenario.name || "New Adventure";
     }
   }
 
@@ -1906,8 +1948,11 @@
     const activeSet = new Set(state.homeTagFilters.map((t) => t.toLowerCase()));
 
     if (els.btnHomeTagFilter) {
-      els.btnHomeTagFilter.textContent = activeSet.size > 0 ? `🏷 Tags (${activeSet.size})` : "🏷 Tags";
       els.btnHomeTagFilter.classList.toggle("active", activeSet.size > 0);
+      els.btnHomeTagFilter.title = activeSet.size > 0 ? `Tags (${activeSet.size} active)` : "Filter by tags";
+      els.btnHomeTagFilter.setAttribute("aria-label", els.btnHomeTagFilter.title);
+      const dot = els.btnHomeTagFilter.querySelector(".home-filter-dot");
+      if (dot) dot.classList.toggle("hidden", activeSet.size === 0);
     }
     if (els.btnHomeTagClear) {
       els.btnHomeTagClear.classList.toggle("hidden", activeSet.size === 0);
@@ -2516,13 +2561,406 @@
     }
   }
 
+  function getChatSetupPlaceholderKeys(cs) {
+    if (!cs) return [];
+    const sc = cs.scenario;
+    const mcState =
+      sc.scenario_type === "multiple_choice" && cs.choiceId
+        ? resolveChoiceChain(sc, cs.choicePath || [], cs.choiceId)
+        : null;
+    const placeholderChain = mcState ? mcState.effectiveChain : [];
+    const keys = extractScenarioPlaceholderKeys(sc, placeholderChain);
+    if (sc.third_person && !sc.character_name && !keys.includes("character.name")) {
+      keys.push("character.name");
+    }
+    return keys;
+  }
+
+  function getChatSetupCurrentQuestion(cs) {
+    if (!cs) return null;
+    const sc = cs.scenario;
+    if (sc.scenario_type === "multiple_choice" && !cs.choiceId) {
+      const mc = resolveChoiceChain(sc, cs.choicePath || [], null);
+      if (mc.currentOptions.length > 0) {
+        const parent = mc.chain.length > 0 ? mc.chain[mc.chain.length - 1] : null;
+        return {
+          kind: "choice",
+          prompt: parent ? parent.label || "Choose an option" : "Choose your path",
+          description: parent ? parent.description || "" : "",
+          options: mc.currentOptions,
+        };
+      }
+    }
+    const keys = getChatSetupPlaceholderKeys(cs);
+    if (cs.placeholderIndex < keys.length) {
+      const key = keys[cs.placeholderIndex];
+      return {
+        kind: "placeholder",
+        key,
+        prompt: key === "character.name" ? "Enter your character's name..." : key,
+      };
+    }
+    return null;
+  }
+
+  function syncChatSetupBar(cs) {
+    if (!cs) return;
+    if (els.btnChatSetupBack) {
+      els.btnChatSetupBack.classList.toggle("hidden", (cs.historyStack || []).length === 0 || cs.starting);
+    }
+    if (els.btnChatSetupInnerSelf) {
+      const isOn = Boolean(cs.enableInnerSelf);
+      els.btnChatSetupInnerSelf.classList.toggle("active", isOn);
+      els.btnChatSetupInnerSelf.setAttribute("aria-pressed", String(isOn));
+    }
+    if (els.btnChatSetupAutoCards) {
+      const acOn = Boolean(cs.enableAutoCards);
+      els.btnChatSetupAutoCards.classList.toggle("active", acOn);
+      els.btnChatSetupAutoCards.setAttribute("aria-pressed", String(acOn));
+    }
+  }
+
+  function renderChatSetupFeed() {
+    const cs = state.chatSetup;
+    if (!cs) return;
+    const feed = els.storyFeed;
+    feed.innerHTML = "";
+
+    const stage = document.createElement("div");
+    stage.className = "chat-setup-stage";
+
+    const q = getChatSetupCurrentQuestion(cs);
+    if (cs.starting) {
+      const title = document.createElement("div");
+      title.className = "chat-setup-prompt-title";
+      title.textContent = "Starting your adventure...";
+      stage.appendChild(title);
+      feed.appendChild(stage);
+      return;
+    }
+
+    let focusTarget = null;
+    if (q) {
+      const title = document.createElement("div");
+      title.className = "chat-setup-prompt-title";
+      title.textContent = q.prompt;
+      stage.appendChild(title);
+
+      if (q.description) {
+        const desc = document.createElement("div");
+        desc.className = "chat-setup-prompt-desc";
+        desc.textContent = q.description;
+        stage.appendChild(desc);
+      }
+
+      if (q.kind === "choice") {
+        const optsWrap = document.createElement("div");
+        optsWrap.className = "chat-setup-options";
+        const levelKey = cs.choicePath.join("/") || "root";
+        const prevSelectedId = (cs.selectedByLevel || {})[levelKey];
+        q.options.forEach((ch) => {
+          const hasKids = Array.isArray(ch.choices) && ch.choices.length > 0;
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "choice-pick-btn" + (ch.id === prevSelectedId ? " selected" : "");
+          const head = document.createElement("div");
+          head.className = "choice-pick-head";
+          const lbl = document.createElement("strong");
+          lbl.textContent = ch.label || "Option";
+          head.appendChild(lbl);
+          if (hasKids) {
+            const pill = document.createElement("span");
+            pill.className = "choice-branch-pill";
+            pill.textContent = `${ch.choices.length} options ›`;
+            head.appendChild(pill);
+          }
+          btn.appendChild(head);
+          const previewText = (ch.description || ch.opening || "").trim();
+          if (previewText) {
+            const preview = document.createElement("span");
+            preview.className = "cc-card-entry";
+            preview.textContent = previewText.slice(0, 140);
+            btn.appendChild(preview);
+          }
+          btn.addEventListener("click", () => selectChatSetupChoice(ch));
+          optsWrap.appendChild(btn);
+        });
+        stage.appendChild(optsWrap);
+
+        if ((cs.historyStack || []).length > 0) {
+          const navRow = document.createElement("div");
+          navRow.className = "chat-setup-nav-row";
+          const backBtn = document.createElement("button");
+          backBtn.type = "button";
+          backBtn.className = "secondary-btn";
+          backBtn.textContent = "← Back";
+          backBtn.addEventListener("click", stepBackChatSetup);
+          navRow.appendChild(backBtn);
+          stage.appendChild(navRow);
+        }
+      } else {
+        const inp = document.createElement("input");
+        inp.type = "text";
+        inp.className = "chat-setup-input";
+        inp.placeholder = "Type here...";
+        inp.autocomplete = "off";
+        inp.value = cs.answers[q.key] || "";
+
+        const navRow = document.createElement("div");
+        navRow.className = "chat-setup-nav-row";
+
+        if ((cs.historyStack || []).length > 0) {
+          const backBtn = document.createElement("button");
+          backBtn.type = "button";
+          backBtn.className = "secondary-btn";
+          backBtn.textContent = "← Back";
+          backBtn.addEventListener("click", stepBackChatSetup);
+          navRow.appendChild(backBtn);
+        }
+
+        const nextBtn = document.createElement("button");
+        nextBtn.type = "button";
+        nextBtn.className = "primary-btn";
+        nextBtn.textContent = "Next →";
+        nextBtn.disabled = !inp.value.trim();
+
+        inp.addEventListener("input", () => {
+          cs.answers[q.key] = inp.value;
+          nextBtn.disabled = !inp.value.trim();
+        });
+        inp.addEventListener("keydown", (e) => {
+          if (e.key === "Enter" && !e.shiftKey) {
+            e.preventDefault();
+            if (inp.value.trim()) {
+              submitChatSetupAnswer(inp.value);
+            }
+          }
+        });
+        nextBtn.addEventListener("click", () => {
+          if (inp.value.trim()) {
+            submitChatSetupAnswer(inp.value);
+          }
+        });
+
+        navRow.appendChild(nextBtn);
+        stage.append(inp, navRow);
+        focusTarget = inp;
+      }
+    }
+
+    const footer = document.createElement("div");
+    footer.className = "chat-setup-footer-actions";
+
+    const pillsWrap = document.createElement("div");
+    pillsWrap.className = "play-setup-script-pills";
+    pillsWrap.setAttribute("role", "group");
+    pillsWrap.setAttribute("aria-label", "Optional Scripts");
+
+    const syncScriptPill = (btn, label, active) => {
+      btn.className = "setup-pill-btn" + (active ? " active" : "");
+      btn.setAttribute("aria-pressed", String(Boolean(active)));
+      btn.textContent = label;
+    };
+
+    const keepInputFocus = (btn) => {
+      const preventBlur = (e) => {
+        if (focusTarget) e.preventDefault();
+      };
+      btn.addEventListener("pointerdown", preventBlur);
+      btn.addEventListener("mousedown", preventBlur);
+    };
+
+    const isBtn = document.createElement("button");
+    isBtn.type = "button";
+    syncScriptPill(isBtn, "🎭 Inner Self", cs.enableInnerSelf);
+    keepInputFocus(isBtn);
+    isBtn.addEventListener("click", () => {
+      if (cs.starting) return;
+      cs.enableInnerSelf = !cs.enableInnerSelf;
+      syncScriptPill(isBtn, "🎭 Inner Self", cs.enableInnerSelf);
+      if (focusTarget && document.activeElement !== focusTarget) {
+        focusTarget.focus({ preventScroll: true });
+      }
+    });
+
+    const acBtn = document.createElement("button");
+    acBtn.type = "button";
+    syncScriptPill(acBtn, "✨ Auto-Cards", cs.enableAutoCards);
+    keepInputFocus(acBtn);
+    acBtn.addEventListener("click", () => {
+      if (cs.starting) return;
+      cs.enableAutoCards = !cs.enableAutoCards;
+      syncScriptPill(acBtn, "✨ Auto-Cards", cs.enableAutoCards);
+      if (focusTarget && document.activeElement !== focusTarget) {
+        focusTarget.focus({ preventScroll: true });
+      }
+    });
+
+    pillsWrap.append(isBtn, acBtn);
+    footer.appendChild(pillsWrap);
+
+    const cancelBtn = document.createElement("button");
+    cancelBtn.type = "button";
+    cancelBtn.className = "ghost-btn small-btn";
+    cancelBtn.textContent = "Cancel";
+    cancelBtn.addEventListener("click", cancelChatSetup);
+    footer.appendChild(cancelBtn);
+
+    stage.appendChild(footer);
+    feed.appendChild(stage);
+    updateControlsState();
+    if (focusTarget) {
+      focusTarget.focus({ preventScroll: true });
+    }
+  }
+
+  async function advanceChatSetupOrStart(cs) {
+    let nextQ = getChatSetupCurrentQuestion(cs);
+    let hops = 0;
+    while (nextQ && nextQ.kind === "choice" && nextQ.options.length === 1 && hops++ < 50) {
+      const onlyChoice = nextQ.options[0];
+      const hasKids = Array.isArray(onlyChoice.choices) && onlyChoice.choices.length > 0;
+      if (hasKids) {
+        cs.choicePath = [...cs.choicePath, onlyChoice.id];
+      } else {
+        cs.choiceId = onlyChoice.id;
+        cs.placeholderIndex = 0;
+      }
+      nextQ = getChatSetupCurrentQuestion(cs);
+    }
+    if (nextQ) {
+      renderChatSetupFeed();
+      els.playerInput.focus({ preventScroll: true });
+      return;
+    }
+    cs.starting = true;
+    renderChatSetupFeed();
+    try {
+      await startStoryFromScenario(cs.scenario.id, {
+        choiceId: cs.choiceId,
+        choicePath: cs.choicePath,
+        placeholderAnswers: cs.answers,
+        enableInnerSelf: cs.enableInnerSelf,
+        enableAutoCards: cs.enableAutoCards,
+      });
+    } catch (err) {
+      if (state.chatSetup === cs) {
+        cs.starting = false;
+        renderChatSetupFeed();
+      }
+      showError(err.message);
+    }
+  }
+
+  async function selectChatSetupChoice(ch) {
+    const cs = state.chatSetup;
+    if (!cs || cs.starting) return;
+    const q = getChatSetupCurrentQuestion(cs);
+    if (!q || q.kind !== "choice") return;
+
+    cs.historyStack.push({
+      choicePath: [...cs.choicePath],
+      choiceId: cs.choiceId,
+      placeholderIndex: cs.placeholderIndex,
+      answers: { ...cs.answers },
+      transcriptLen: cs.transcript.length,
+    });
+    cs.transcript.push(
+      { role: "prompt", text: q.prompt },
+      { role: "answer", text: ch.label || "Option" }
+    );
+
+    const hasKids = Array.isArray(ch.choices) && ch.choices.length > 0;
+    if (!cs.selectedByLevel) cs.selectedByLevel = {};
+    cs.selectedByLevel[cs.choicePath.join("/") || "root"] = ch.id;
+    if (hasKids) {
+      cs.choicePath = [...cs.choicePath, ch.id];
+    } else {
+      cs.choiceId = ch.id;
+      cs.placeholderIndex = 0;
+    }
+    els.playerInput.value = "";
+    els.playerInput.style.height = "auto";
+    await advanceChatSetupOrStart(cs);
+  }
+
+  async function submitChatSetupAnswer(rawText) {
+    const cs = state.chatSetup;
+    if (!cs || cs.starting) return;
+    const val = String(rawText || "").trim();
+    if (!val) return;
+    const q = getChatSetupCurrentQuestion(cs);
+    if (!q) return;
+
+    if (q.kind === "choice") {
+      let matched = null;
+      if (/^\d+$/.test(val)) {
+        const idx = Number.parseInt(val, 10) - 1;
+        if (idx >= 0 && idx < q.options.length) {
+          matched = q.options[idx];
+        }
+      }
+      if (!matched) {
+        const lower = val.toLowerCase();
+        matched =
+          q.options.find((o) => (o.label || "").trim().toLowerCase() === lower) ||
+          q.options.find((o) => (o.label || "").trim().toLowerCase().startsWith(lower));
+      }
+      if (!matched) {
+        showError(`Please click an option or enter a number from 1 to ${q.options.length}.`);
+        return;
+      }
+      await selectChatSetupChoice(matched);
+      return;
+    }
+
+    cs.historyStack.push({
+      choicePath: [...cs.choicePath],
+      choiceId: cs.choiceId,
+      placeholderIndex: cs.placeholderIndex,
+      answers: { ...cs.answers },
+      transcriptLen: cs.transcript.length,
+    });
+    cs.transcript.push(
+      { role: "prompt", text: q.prompt },
+      { role: "answer", text: val }
+    );
+    cs.answers[q.key] = val;
+    cs.placeholderIndex += 1;
+    els.playerInput.value = "";
+    els.playerInput.style.height = "auto";
+    await advanceChatSetupOrStart(cs);
+  }
+
+  function stepBackChatSetup() {
+    const cs = state.chatSetup;
+    if (!cs || cs.starting || !cs.historyStack.length) return;
+    const prev = cs.historyStack.pop();
+    cs.choicePath = prev.choicePath;
+    cs.choiceId = prev.choiceId;
+    cs.placeholderIndex = prev.placeholderIndex;
+    cs.transcript = cs.transcript.slice(0, prev.transcriptLen);
+    els.playerInput.value = "";
+    els.playerInput.style.height = "auto";
+    renderChatSetupFeed();
+    els.playerInput.focus({ preventScroll: true });
+  }
+
+  function cancelChatSetup() {
+    state.chatSetup = null;
+    els.playerInput.value = "";
+    els.playerInput.style.height = "auto";
+    setActiveView("home");
+  }
+
   async function initiatePlayScenario(sc) {
     const keys = extractScenarioPlaceholderKeys(sc);
+    const needsThirdPersonName = Boolean(sc.third_person && !sc.character_name && !keys.includes("character.name"));
     const needsSetup =
       sc.scenario_type === "multiple_choice" ||
       sc.scenario_type === "character_creator" ||
       keys.length > 0 ||
-      (sc.third_person && !sc.character_name);
+      needsThirdPersonName;
 
     if (!needsSetup) {
       await startStoryFromScenario(sc.id);
@@ -2536,6 +2974,32 @@
     const preAutoCards = scAttached.some(
       (x) => (x.script_id === "community-auto-cards" || x.script_id === "community-inner-self-ac") && x.enabled !== false
     );
+
+    if (sc.scenario_type !== "character_creator") {
+      abortActiveStream();
+      await flushPendingAdventureSave();
+      state.currentStory = null;
+      state.playSetup = null;
+      els.playSetupModal.classList.add("hidden");
+      closeScenarioModal();
+      state.chatSetup = {
+        scenario: sc,
+        choicePath: [],
+        choiceId: null,
+        answers: {},
+        placeholderIndex: 0,
+        transcript: [],
+        historyStack: [],
+        enableInnerSelf: preInnerSelf,
+        enableAutoCards: preAutoCards,
+        starting: false,
+      };
+      els.playerInput.value = "";
+      els.playerInput.style.height = "auto";
+      setActiveView("play");
+      await advanceChatSetupOrStart(state.chatSetup);
+      return;
+    }
 
     state.playSetup = {
       scenario: sc,
@@ -2594,6 +3058,7 @@
     if (enableInnerSelf || enableAutoCards) {
       await refreshScriptsList();
     }
+    state.chatSetup = null;
     state.currentStory = data.story;
     state.editingSegmentId = null;
     resetTransientStoryUI();
@@ -3410,6 +3875,10 @@
   }
 
   async function handleSend() {
+    if (state.chatSetup) {
+      await submitChatSetupAnswer(els.playerInput.value);
+      return;
+    }
     if (state.isGenerating) {
       requestStopGeneration(state.currentStory?.id);
       return;
@@ -4377,6 +4846,7 @@
     els.btnHome.addEventListener("click", () => {
       abortActiveStream();
       flushPendingAdventureSave();
+      state.chatSetup = null;
       setActiveView("home");
     });
     els.homeTabs.forEach((tab) => {
@@ -4548,6 +5018,18 @@
       if (!state.playSetup) return;
       state.playSetup.enableAutoCards = !state.playSetup.enableAutoCards;
       syncPlaySetupScriptPills(state.playSetup);
+    });
+    els.btnChatSetupBack?.addEventListener("click", stepBackChatSetup);
+    els.btnChatSetupCancel?.addEventListener("click", cancelChatSetup);
+    els.btnChatSetupInnerSelf?.addEventListener("click", () => {
+      if (!state.chatSetup || state.chatSetup.starting) return;
+      state.chatSetup.enableInnerSelf = !state.chatSetup.enableInnerSelf;
+      syncChatSetupBar(state.chatSetup);
+    });
+    els.btnChatSetupAutoCards?.addEventListener("click", () => {
+      if (!state.chatSetup || state.chatSetup.starting) return;
+      state.chatSetup.enableAutoCards = !state.chatSetup.enableAutoCards;
+      syncChatSetupBar(state.chatSetup);
     });
     els.btnCancelPlaySetup.addEventListener("click", closePlaySetupModal);
     els.btnBackPlaySetup.addEventListener("click", () => {
