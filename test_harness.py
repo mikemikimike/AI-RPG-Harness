@@ -1542,6 +1542,10 @@ class TestServerAPI(unittest.TestCase):
             return t;
           }
           if (hook === 'context') {
+            state.seenContextInfo = {
+              hasMaxChars: typeof info.maxChars === 'number' && info.maxChars > 0,
+              hasMemLen: typeof info.memoryLength === 'number',
+            };
             const lastSeg = history.length > 0 ? history[history.length - 1].text : '';
             if (lastSeg.includes('HALT_CONTEXT')) {
               state.message = 'Paused by context script';
@@ -1553,6 +1557,10 @@ class TestServerAPI(unittest.TestCase):
             return [t + '\\n[InnerThoughts: watchful]', s];
           }
           if (hook === 'output') {
+            state.seenOutputInfo = {
+              hasMaxChars: typeof info.maxChars === 'number' && info.maxChars > 0,
+              hasMemLen: typeof info.memoryLength === 'number',
+            };
             if (t.includes('CARD_JSON:')) {
               addStoryCard({ keys: 'aldric', value: 'Aldric is a stern blacksmith.', type: 'Character', title: 'Aldric', description: 'Auto-generated' });
               state.message = 'Auto-Cards created Aldric!';
@@ -1647,8 +1655,10 @@ class TestServerAPI(unittest.TestCase):
 
             _, st1 = self._req("GET", f"/api/stories/{story_id}")
             s1 = st1["story"]
-            self.assertTrue(s1["script_state"]["seenInfo"]["hasMaxChars"])
-            self.assertTrue(s1["script_state"]["seenInfo"]["hasMemLen"])
+            self.assertFalse(s1["script_state"]["seenInfo"]["hasMaxChars"])
+            self.assertFalse(s1["script_state"]["seenInfo"]["hasMemLen"])
+            self.assertTrue(s1["script_state"]["seenContextInfo"]["hasMaxChars"])
+            self.assertTrue(s1["script_state"]["seenContextInfo"]["hasMemLen"])
             self.assertEqual(s1["script_state"]["seenInfo"]["histStartType"], "start")
             self.assertEqual(s1["story_cards"][0]["entry"], "Updated Nera bio via .value")
             self.assertEqual(s1["story_cards"][0]["description"], "Config notes v2")
@@ -1672,6 +1682,8 @@ class TestServerAPI(unittest.TestCase):
 
             _, st2 = self._req("GET", f"/api/stories/{story_id}")
             s2 = st2["story"]
+            self.assertFalse(s2["script_state"]["seenOutputInfo"]["hasMaxChars"])
+            self.assertFalse(s2["script_state"]["seenOutputInfo"]["hasMemLen"])
             self.assertEqual(s2["script_state"]["message"], "Auto-Cards created Aldric!")
             self.assertEqual(len(s2["story_cards"]), 2)
             self.assertEqual(s2["story_cards"][1]["entry"], "Aldric is a stern blacksmith.")

@@ -1559,16 +1559,21 @@ def run_story_scripts(
         for c in story.story_cards
     ]
     ctx_limit = resolve_context_limit(story.settings.context_length, max_context_limit)
-    info_payload = {
+    info_payload: dict[str, Any] = {
         "actionCount": len(story.segments),
         "characterName": story.character_name,
         "characterNames": [story.character_name] if story.character_name.strip() else [],
         "thirdPerson": story.third_person,
-        "memoryLength": len(_effective_plot_essentials(story)),
-        "maxChars": ctx_limit * 4,
         "title": story.title,
-        **(extra_info or {}),
     }
+    if hook == "context":
+        # AI Dungeon only defines maxChars and memoryLength on the context hook;
+        # scripts like Inner Self / Auto-Cards use Number.isInteger(info.maxChars)
+        # to detect the context phase.
+        info_payload["memoryLength"] = len(_effective_plot_essentials(story))
+        info_payload["maxChars"] = ctx_limit * 4
+    if extra_info:
+        info_payload.update(extra_info)
 
     for sc in scripts:
         code = sc.get(hook, "").strip()
