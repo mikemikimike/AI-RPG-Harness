@@ -326,3 +326,32 @@
 - [ ] Add persistence & validation tests: corrupt JSON handling in `load_*` / `list_*` / `_read_settings_doc`, explicit `null` fields in `from_dict`, `_safe_id` invalid-input rejection, and concurrent file writes.
 - [ ] Add context & history tests: `max_context_limit < 1024`, `req_used_tokens > ctx_limit`, truncation of `ai_instructions` / `plot_essentials` / `authors_note`, `frontMemory`/`authorsNote` script overrides, `find_triggered_story_cards` with `card_budget_tokens > 500`, whitespace-only segments, multi-turn context script modification, `erase_to_here` no-op `redo_stack` preservation, 25-entry undo/redo cap, and undo/erase vs `last_summarized_count`/`last_memory_bank_count`/`memories`.
 - [ ] Add text, script & preset tests: `remove_repeated_leading_sentences` `\n\n` preservation, `format_player_text` (`"me"`, `"I'm"` in third-person, unbalanced quotes), multi-script chaining & error logging, `save_endpoint_config` presets (`save_preset_name`, `activate_preset_id`, `delete_preset_id`, `clear_api_key`), and pinned-card import without `keys`.
+
+---
+
+## Community Scripts Audit (Inner Self & Auto-Cards)
+
+- [ ] **Auto-seed `Configure \nInner Self` from story character, POV, and existing Story Cards**
+  - **Locations:** `harness.py` (`create_story` / `run_story_scripts`), `scripts/community-inner-self.json`, `scripts/community-inner-self-ac.json`
+  - **Issue:** Inner Self initializes `Configure \nInner Self` with `First name of player character: "Example"`, `Adventure in 1st, 2nd, or 3rd person: 2nd`, and an empty NPC list in `description` (Notes). Until the user manually edits that Story Card, `agents` is empty and Inner Self performs zero operations (`ops: 0`, `agent: ""`, no `🎭​ <NPC>` brain cards).
+  - **Fix:** When `Configure \nInner Self` is created or first detected with default/empty values, populate `First name of player character` from `story.character_name`, POV from `story.third_person`, and seed the bottom of `description` (Notes) with first names from existing character Story Cards (excluding config cards).
+
+- [ ] **Tune `Configure \nAuto-Cards` default settings for smoother local play**
+  - **Locations:** `harness.py` (`ensure_community_script`), `scripts/community-inner-self-ac.json`
+  - **Issue:** Auto-Cards defaults to `Minimum turns cooldown for new cards: 40`, `Also detect titles from player inputs: false`, and `New cards perform memory updates: false`. In stories where the main cast already has Story Cards, it triggers very rarely and never updates existing cards with new memories.
+  - **Fix:** Consider seeding friendlier defaults on newly initialized `Configure \nAuto-Cards` cards (e.g., cooldown `10–15`, `readFromInputs: true`, and optionally `defaultCardsDoMemoryUpdates: true`) or exposing a quick preset in the Scripts UI.
+
+- [ ] **Reconcile `community-inner-self` + `community-auto-cards` into `community-inner-self-ac` on existing stories**
+  - **Locations:** `static/app.js:4699-4732`; `server.py:1200-1212`; `harness.py:2853-2877`
+  - **Issue:** New-adventure creation deduplicates and upgrades standalone Inner Self + Auto-Cards into the coordinated `community-inner-self-ac` script, but installing `+ Inner Self (🎭)` and `+ Auto-Cards` from the Scripts drawer on an existing story attaches both `community-inner-self` and `community-auto-cards` separately, risking conflicting hooks.
+  - **Fix:** Apply the same reconciliation/upgrade to `community-inner-self-ac` when attaching community scripts to an existing story (or via `PATCH /api/stories/<id>`).
+
+- [ ] **Skip `remove_repeated_leading_sentences()` when a `context` script replaced the prompt wholesale**
+  - **Locations:** `harness.py:1937-1948`; `server.py:2283-2292`
+  - **Issue:** `server.py` runs `remove_repeated_leading_sentences()` on the model output before calling `run_story_scripts(latest, "output", full_text)`. When Inner Self or Auto-Cards replaces the prompt wholesale for a card-generation or thought-formation meta-prompt, stripping leading sentences beforehand can alter the structured output the script's `output` hook expects to parse.
+  - **Fix:** Propagate `replaced_wholesale` from `build_context_plan()` and skip `remove_repeated_leading_sentences()` for that turn when `True`.
+
+- [ ] **Add a live play-screen status indicator for Inner Self & Auto-Cards**
+  - **Locations:** `static/index.html`, `static/app.js`
+  - **Issue:** `🎭` only appears on the active NPC's Story Card title (`🎭​ <NPC>`) once Inner Self is configured and triggered, giving no play-screen visibility into whether Inner Self is active, which NPC brain is currently engaged (`script_state.InnerSelf.agent`), or Auto-Cards' remaining cooldown (`script_state.AutoCards.generation.cooldown`).
+  - **Fix:** Render a compact status pill in the play header/toolbar reading `story.script_state.InnerSelf` (e.g., `🎭 <agent>` or `🎭 no NPCs`) and `story.script_state.AutoCards.generation.cooldown`.
