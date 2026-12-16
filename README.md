@@ -43,7 +43,10 @@ AI RPG Harness gives you a clean, distraction-free dark-mode home for interactiv
 - **Edit Any Turn:** Click or tap any message to **Edit**, **Delete**, **Erase to Here**, **Change Name** (in Third Person mode), or **View Context**.
 
 ### 🗺️ Scenarios, Choices & Characters
-- **Ready Out of the Box:** Comes with two starter worlds (*The Rusty Lantern* and *Orbital Relay 9*) in a clean **Adventures / Scenarios** home hub.
+- **Compact Home Hub:** Clean two-tier toolbar with **Adventures / Scenarios** tabs, icon-only **Import** and **`+ Create`** actions, live search, **Sort** selector, and **Tag filtering** backed by **LLM auto-tagging** and a shared **Tag Library**.
+- **Ready Out of the Box:** Comes with starter worlds (*The Rusty Lantern* and *Orbital Relay 9*) you can preview, customize, or jump straight into.
+- **Scenario Preview Screen:** Click any scenario card to inspect its full description, opening, and tags before clicking **Play** or **Edit**.
+- **Conversational In-Chat Setup:** Answer `${placeholder}` prompts, navigate **Multiple Choice** branches, or step through **Character Creator** right inside the chat stream—with **Back / Cancel** navigation and one-click **🎭 Inner Self** / **✨ Auto-Cards** pills.
 - **Three Scenario Types:**
   - **Story:** Classic opening prompt with fill-in-the-blank `${placeholder}` questions and optional Third Person mode.
   - **Multiple Choice:** Multi-level branching paths where each choice can bring its own opening, lore, Story Cards, and scripts.
@@ -53,7 +56,14 @@ AI RPG Harness gives you a clean, distraction-free dark-mode home for interactiv
 <p align="center">
   <img src="docs/screenshots/home.png" alt="AI RPG Harness Home hub showing Scenarios" width="800" />
   <br />
-  <sub>The Home hub: jump into any scenario with a click, create your own, or import from AI Dungeon.</sub>
+  <sub>The redesigned Home hub: compact two-tier toolbar, live search, Sort &amp; Tag filters, and tagged scenario cards.</sub>
+</p>
+
+<p align="center">
+  <img src="docs/screenshots/scenario-preview.png" alt="Scenario Preview modal" width="400" />
+  <img src="docs/screenshots/chat-setup.png" alt="Conversational in-chat scenario setup" width="400" />
+  <br />
+  <sub>New screens: Scenario Preview (left) and Conversational In-Chat Setup with optional script toggles (right).</sub>
 </p>
 
 ### 🧠 Memory That Keeps Up With Long Stories
@@ -64,12 +74,14 @@ AI RPG Harness gives you a clean, distraction-free dark-mode home for interactiv
 
 ### 🔌 Any AI, Any Device, Extra Add-ons
 
-<img align="right" src="docs/screenshots/gameplay-mobile.png" alt="AI RPG Harness mobile gameplay" width="240" />
+<img align="right" src="docs/screenshots/gameplay-mobile.png" alt="AI RPG Harness mobile gameplay" width="210" />
+<img align="right" src="docs/screenshots/home-mobile.png" alt="AI RPG Harness mobile home hub" width="210" />
 
 - **Local or Cloud AI:** Works with **llama.cpp**, **Ollama**, **LM Studio**, **vLLM**, **OpenRouter**, **OpenAI**, and other OpenAI-compatible servers. Switch endpoints or models right inside the app—no restart needed.
-- **Smart Model Adaptation:** Automatically detects your model's maximum context window and shows the right **Thinking / Reasoning** control (either a 5-step effort slider or a simple on/off toggle) when supported.
+- **Smart Model Adaptation & KV Caching:** Automatically detects your model's maximum context window, enforces model-supported **Thinking / Reasoning** effort levels (with an adjustable **Thinking Limit** slider), and preserves single-turn thinking for **KV prompt cache** hits.
+- **Server-Side Generation & Auto-Resume:** Responses continue generating on the server even if you switch tabs or lose connection on mobile, and resume streaming automatically when you reconnect.
 - **One-Click Community Scripts:** Toggle **🎭 Inner Self** (NPC memory, goals, and secrets) and **✨ Auto-Cards** (automatic Story Card creation) right when starting an adventure, or write and test your own JavaScript hooks.
-- **Play on Your Phone:** Responsive mobile layout with swipe gestures and one-command [Tailscale](https://tailscale.com/) support so you can keep playing from anywhere.
+- **Play on Your Phone:** Responsive mobile layout (including a single-row mobile Home toolbar) with swipe gestures and one-command [Tailscale](https://tailscale.com/) support so you can keep playing from anywhere.
 - **Instant Auto-Save & `.zip` Backups:** Every setting change saves automatically, and you can download any adventure as a `.zip` backup anytime.
 
 <br clear="right" />
@@ -158,8 +170,8 @@ To connect to Ollama, LM Studio, or a cloud provider:
 
 ### 2. Start an Adventure
 - Switch between **Adventures** (saved stories) and **Scenarios** (starter worlds, custom scenarios, or imported scenarios).
-- Click any scenario card to start playing—or use **+ Create Scenario** and **📥 Import** in the top-right.
-- On the setup screen, you can also toggle **🎭 Inner Self** and **✨ Auto-Cards** on with a single click before starting.
+- Use the search bar, **Sort** icon, and **Tags** filter to find worlds quickly—or use **`+ Create`** and the **Import** icon button in the top-right.
+- Click any scenario card to open **Scenario Preview**, then click **Play** to launch the conversational in-chat setup (where you can also toggle **🎭 Inner Self** and **✨ Auto-Cards** with one click).
 
 ### 3. Take Turns & Steer the Story
 Click the mode pill at the bottom-left (or use keyboard shortcuts) to choose how your turn is sent:
@@ -249,6 +261,7 @@ Click the mode pill at the bottom-left (or use keyboard shortcuts) to choose how
 ├── test_harness.py          # Automated unit & API test suite
 ├── package.json             # Optional Playwright dependency manifest
 ├── scenarios/               # Starter scenarios (tavern.json, station.json) & user scenarios
+├── tag_library.json         # Shared tag library for scenario tagging & filtering
 ├── docs/screenshots/        # README UI screenshots
 └── static/
     ├── index.html           # Single-page app shell, drawers & modals
