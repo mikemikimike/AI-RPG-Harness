@@ -3,6 +3,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 LLM_PORT="${LLM_PORT:-8080}"
+APP_HOST="${HOST:-127.0.0.1}"
 APP_PORT="${PORT:-7860}"
 PID_FILE="$ROOT/.server.pid"
 
@@ -33,8 +34,12 @@ cmd_status() {
   else
     echo "LLM server   : STOPPED (expected at ${llm_base})"
   fi
-  if curl -sf "http://127.0.0.1:${APP_PORT}/api/llm/status" >/dev/null 2>&1; then
-    echo "Web UI       : RUNNING (http://127.0.0.1:${APP_PORT})"
+  local probe_host="$APP_HOST"
+  if [[ "$probe_host" == "0.0.0.0" || "$probe_host" == "::" ]]; then
+    probe_host="127.0.0.1"
+  fi
+  if curl -sf "http://${probe_host}:${APP_PORT}/api/llm/status" >/dev/null 2>&1; then
+    echo "Web UI       : RUNNING (http://${probe_host}:${APP_PORT})"
     if command -v tailscale >/dev/null 2>&1; then
       ts_ip=$(tailscale ip -4 2>/dev/null | head -n1 || true)
       if [[ -n "$ts_ip" ]]; then
@@ -46,23 +51,54 @@ cmd_status() {
   fi
 }
 
+_wait_for_pids_exit() {
+  local pids=("$@")
+  local deadline=$((SECONDS + 5))
+  while (( SECONDS < deadline )); do
+    local alive=0
+    for p in "${pids[@]}"; do
+      if [[ -n "$p" ]] && kill -0 "$p" 2>/dev/null; then
+        alive=1
+        break
+      fi
+    done
+    if [[ "$alive" -eq 0 ]]; then
+      return 0
+    fi
+    sleep 0.1
+  done
+  for p in "${pids[@]}"; do
+    if [[ -n "$p" ]] && kill -0 "$p" 2>/dev/null; then
+      kill -9 "$p" 2>/dev/null || true
+    fi
+  done
+}
+
 cmd_stop() {
   local stopped=0
+  local pids_to_wait=()
   if [[ -f "$PID_FILE" ]]; then
     pid="$(cat "$PID_FILE")"
     if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
       kill "$pid" 2>/dev/null || true
+      pids_to_wait+=("$pid")
       echo "Stopped Web UI (PID $pid)"
       stopped=1
     fi
     rm -f "$PID_FILE"
   fi
   local extra_pids
-  extra_pids="$(ps -eo pid,args | awk -v p="$ROOT/server.py" 'index($0, p) && !/awk/ {print $1}')"
+  extra_pids="$(ps -eo pid,args | awk -v p="$ROOT/server.py" '$2 ~ /python/ { for (i=3; i<=NF; i++) if ($i == p) { print $1; break } }')"
   if [[ -n "$extra_pids" ]]; then
-    kill $extra_pids 2>/dev/null || true
+    for ep in $extra_pids; do
+      kill "$ep" 2>/dev/null || true
+      pids_to_wait+=("$ep")
+    done
     echo "Stopped Web UI"
     stopped=1
+  fi
+  if (( ${#pids_to_wait[@]} > 0 )); then
+    _wait_for_pids_exit "${pids_to_wait[@]}"
   fi
   if [[ "$stopped" -eq 0 ]]; then
     echo "No background Web UI running"

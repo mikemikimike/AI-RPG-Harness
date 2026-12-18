@@ -2,8 +2,22 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createRequire } from "node:module";
+import { fileURLToPath } from "node:url";
 
 const require = createRequire(import.meta.url);
+
+function isAidungeonGraphqlUrl(rawUrl) {
+  try {
+    const u = new URL(rawUrl);
+    return (
+      (u.protocol === "https:" || u.protocol === "http:") &&
+      u.hostname === "api.aidungeon.com" &&
+      (u.pathname === "/graphql" || u.pathname.startsWith("/graphql/"))
+    );
+  } catch {
+    return false;
+  }
+}
 
 function loadPlaywright() {
   const candidates = ["playwright", "playwright-core"];
@@ -69,7 +83,7 @@ async function fetchScenarioGraphql(page, shortId) {
   let playScenario = null;
 
   const onResponse = async (resp) => {
-    if (!resp.url().includes("api.aidungeon.com/graphql")) return;
+    if (!isAidungeonGraphqlUrl(resp.url())) return;
     if (resp.status() !== 200) return;
     try {
       const json = await resp.json();
@@ -124,7 +138,7 @@ async function fetchScenarioGraphql(page, shortId) {
 async function fetchOptionScenario(page, shortId) {
   let playScenario = null;
   const onResponse = async (resp) => {
-    if (!resp.url().includes("api.aidungeon.com/graphql") || resp.status() !== 200) return;
+    if (!isAidungeonGraphqlUrl(resp.url()) || resp.status() !== 200) return;
     try {
       const json = await resp.json();
       const items = Array.isArray(json) ? json : [json];
@@ -266,7 +280,16 @@ async function main() {
   }
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+function isMainEntrypoint() {
+  if (!process.argv[1]) return false;
+  try {
+    return fs.realpathSync(fileURLToPath(import.meta.url)) === fs.realpathSync(process.argv[1]);
+  } catch {
+    return path.resolve(fileURLToPath(import.meta.url)) === path.resolve(process.argv[1]);
+  }
+}
+
+if (isMainEntrypoint()) {
   main().catch((err) => {
     console.error(err?.message || String(err));
     process.exit(1);

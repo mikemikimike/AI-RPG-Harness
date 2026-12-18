@@ -1,7 +1,13 @@
 import http.client
 import json
+import os
+import shutil
+import socket
+import subprocess
 import threading
+import time
 import unittest
+from unittest import mock
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -90,31 +96,618 @@ class TestHarness(unittest.TestCase):
             ["system", "user", "assistant", "user", "assistant", "user"],
         )
 
+    def test_rank_memories_and_dropped_memories_warning(self):
+        self.assertEqual(harness.rank_memories([], "lantern"), [])
+        m_old = harness.MemoryItem(id="m_old", text="Bronze key in the cellar.", created_at="2026-01-01T00:00:00Z")
+        m_new = harness.MemoryItem(id="m_new", text="Bronze key in the cellar.", created_at="2026-01-02T00:00:00Z")
+        # Short/stop-only query falls back to reversed order with 0.0 score
+        short_ranked = harness.rank_memories([m_old, m_new], "a")
+        self.assertEqual([(m.id, s) for m, s in short_ranked], [("m_new", 0.0), ("m_old", 0.0)])
+        # Tie-break by created_at descending
+        tie_ranked = harness.rank_memories([m_old, m_new], "bronze key")
+        self.assertEqual([m.id for m, _ in tie_ranked], ["m_new", "m_old"])
+        self.assertEqual(tie_ranked[0][1], tie_ranked[1][1])
 
-class TestServerAPI(unittest.TestCase):
+        # Tight mem_budget drops excess memories and emits warning
+        many_mems = [
+            harness.MemoryItem(id=f"m{i}", text=f"Lantern clue number {i} " + ("detail " * 40))
+            for i in range(6)
+        ]
+        st = harness.Story(
+            id="drop_mem",
+            title="Drop Mem",
+            settings=harness.StorySettings(context_length=1024, max_tokens=200, memory_bank_enabled=True),
+            memories=many_mems,
+            segments=[harness.Segment(id="s1", kind="do", text="You inspect the lantern clue.")],
+        )
+        plan = harness.build_context_plan(st, apply_context_scripts=False)
+        self.assertTrue(any("Memory Bank item(s) omitted" in w for w in plan["warnings"]))
+
+    def test_context_splicing_and_edge_cases(self):
+        # 1. max_context_limit < 1024 clamps context_limit, whitespace-only segments skipped
+        st_small = harness.Story(
+            id="small_max_ctx",
+            title="Small Max",
+            settings=harness.StorySettings(context_length=4096, max_tokens=100),
+            segments=[
+                harness.Segment(id="w1", kind="story", text="   \n  "),
+                harness.Segment(id="s1", kind="do", text="You knock."),
+            ],
+        )
+        plan_small = harness.build_context_plan(st_small, apply_context_scripts=False, max_context_limit=512)
+        self.assertEqual(plan_small["context_limit"], 512)
+        sec_small = {s["key"]: s["text"] for s in plan_small["sections"]}
+        self.assertEqual(sec_small["history"], "> You knock.")
+
+        # 2. find_triggered_story_cards with card_budget_tokens > 500
+        big_cards = [
+            harness.StoryCard(id="c1", title="Rune", keys="rune", entry="Glowing rune. " * 20),
+            harness.StoryCard(id="c2", title="Gate", keys="gate", entry="Iron gate. " * 300),
+        ]
+        st_cards = harness.Story(
+            id="card_budget",
+            title="Card Budget",
+            story_cards=big_cards,
+            segments=[harness.Segment(id="s1", kind="do", text="You touch the rune and gate.")],
+        )
+        selected = harness.find_triggered_story_cards(st_cards, scan_segments=4, card_budget_tokens=600)
+        self.assertEqual([c.id for c in selected], ["c1"])
+
+        # 3. Mocked run_js_hook: clearing Plot Essentials, mid-history edit collapse, and ok=False fallback
+        st_script = harness.Story(
+            id="ctx_splice",
+            title="Ctx Splice",
+            plot_essentials="Secret rule.",
+            builtin_script={"enabled": True, "context": "return text;"},
+            segments=[
+                harness.Segment(id="s1", kind="opening", text="Opening beat."),
+                harness.Segment(id="s2", kind="ai", text="Middle beat."),
+                harness.Segment(id="s3", kind="do", text="Latest beat."),
+            ],
+        )
+        # 3a. Clearing Plot Essentials to ""
+        with mock.patch(
+            "harness.run_js_hook",
+            side_effect=lambda **kw: {
+                "ok": True,
+                "text": kw["text"].replace("Secret rule.", ""),
+                "stop": False,
+                "state": {},
+                "storyCards": kw["story_cards"],
+                "quests": [],
+                "logs": [],
+            },
+        ):
+            p_clear = harness.build_context_plan(st_script, apply_context_scripts=True)
+        self.assertNotIn("Secret rule.", p_clear["messages"][1]["content"])
+
+        # 3b. Multi-turn mid-history edit collapses messages into [system, user]
+        with mock.patch(
+            "harness.run_js_hook",
+            side_effect=lambda **kw: {
+                "ok": True,
+                "text": kw["text"].replace("Middle beat.", "Edited middle beat."),
+                "stop": False,
+                "state": {},
+                "storyCards": kw["story_cards"],
+                "quests": [],
+                "logs": [],
+            },
+        ):
+            p_collapse = harness.build_context_plan(st_script, apply_context_scripts=True)
+        self.assertEqual([m["role"] for m in p_collapse["messages"]], ["system", "user"])
+        self.assertIn("Edited middle beat.", p_collapse["messages"][1]["content"])
+
+        # 3c. ok=False preserves original messages and records script error
+        with mock.patch(
+            "harness.run_js_hook",
+            return_value={"ok": False, "error": "boom", "text": "ignored", "stop": False, "logs": []},
+        ):
+            p_err = harness.build_context_plan(st_script, apply_context_scripts=True)
+        self.assertEqual(len(p_err["messages"]), 4)
+        self.assertTrue(any("boom" in e for e in st_script.script_logs))
+
+    def test_overlap_continuation_and_trim_guards(self):
+        # _strip_suffix_prefix_overlap mid-word and all-overlap guards
+        self.assertEqual(harness._strip_suffix_prefix_overlap("alking away", "walk"), ("alking away", ""))
+        self.assertEqual(
+            harness._strip_suffix_prefix_overlap("Exact trailing clause", "Exact trailing clause"),
+            ("Exact trailing clause", ""),
+        )
+        # Complete tail requires >=4 words & >=16 chars; incomplete tail allows >=2 words & >=6 chars
+        self.assertEqual(
+            harness._strip_suffix_prefix_overlap("red door opens", "You see the red door."),
+            ("red door opens", ""),
+        )
+        self.assertEqual(
+            harness._strip_suffix_prefix_overlap("red door creaks", "You push the red door"),
+            ("creaks", "red door"),
+        )
+
+        # join_ai_continuation punctuation, em-dash, quote, lowercase, complete-sentence
+        self.assertEqual(harness.join_ai_continuation("She paused", ", then spoke."), "She paused, then spoke.")
+        self.assertEqual(harness.join_ai_continuation("Wait—", "he whispered."), "Wait—he whispered.")
+        self.assertEqual(harness.join_ai_continuation("She said, \u201c", "Hello.\u201d"), "She said, \u201cHello.\u201d")
+        self.assertEqual(harness.join_ai_continuation("The wind", "howls loudly."), "The wind howls loudly.")
+        self.assertEqual(harness.join_ai_continuation("The door shuts.", "Rain falls."), "The door shuts.\n\nRain falls.")
+
+        # trim_incomplete_sentence len // 4 guard
+        early_dot = "Hi. " + ("a " * 40) + "unfinished"
+        self.assertEqual(harness.trim_incomplete_sentence(early_dot), early_dot)
+
+    def test_undo_redo_erase_and_retry_variant_edges(self):
+        # 1. undo_story on opening-only returns False; on non-opening without undo_stack pops segment
+        opening_only = harness.Story(
+            id="u1",
+            title="U1",
+            segments=[harness.Segment(id="o", kind="opening", text="Start.")],
+        )
+        self.assertFalse(harness.undo_story(opening_only))
+
+        no_stack = harness.Story(
+            id="u2",
+            title="U2",
+            segments=[
+                harness.Segment(id="o", kind="opening", text="Start."),
+                harness.Segment(id="s1", kind="do", text="You step forward."),
+            ],
+        )
+        self.assertTrue(harness.undo_story(no_stack))
+        self.assertEqual(len(no_stack.segments), 1)
+        self.assertTrue(harness.redo_story(no_stack))
+        self.assertEqual(len(no_stack.segments), 2)
+
+        # 2. 25-entry undo/redo cap + push_undo_snapshot clears redo_stack
+        capped = harness.Story(
+            id="u3",
+            title="U3",
+            segments=[harness.Segment(id="o", kind="opening", text="Start.")],
+        )
+        for i in range(30):
+            harness.push_undo_snapshot(capped)
+            capped.segments.append(harness.Segment(id=f"s{i}", kind="do", text=f"Step {i}."))
+        self.assertEqual(len(capped.undo_stack), 25)
+        self.assertEqual(capped.redo_stack, [])
+        for _ in range(25):
+            self.assertTrue(harness.undo_story(capped))
+        self.assertEqual(len(capped.redo_stack), 25)
+        harness.push_undo_snapshot(capped)
+        self.assertEqual(capped.redo_stack, [])
+
+        # 3. erase_to_here no-op preserves redo_stack
+        capped.redo_stack = [[{"id": "r1", "kind": "do", "text": "Redo item."}]]
+        self.assertEqual(harness.erase_to_here(capped, "nonexistent"), 0)
+        self.assertEqual(len(capped.redo_stack), 1)
+
+        # 4. cycle_retry_variant: non-AI no-op, explicit variant_idx (clamped & same-idx), wrap-around
+        non_ai = harness.Story(id="c1", title="C1", segments=[harness.Segment(id="s1", kind="do", text="Do.")])
+        self.assertFalse(harness.cycle_retry_variant(non_ai))
+
+        ai_story = harness.Story(
+            id="c2",
+            title="C2",
+            segments=[harness.Segment(id="a1", kind="ai", text="V0", variants=["V0", "V1", "V2"], variant_idx=0)],
+        )
+        self.assertFalse(harness.cycle_retry_variant(ai_story, variant_idx=0))
+        self.assertTrue(harness.cycle_retry_variant(ai_story, variant_idx=99))
+        self.assertEqual(ai_story.segments[0].variant_idx, 2)
+        self.assertEqual(ai_story.segments[0].text, "V2")
+        self.assertTrue(harness.cycle_retry_variant(ai_story, direction=1))
+        self.assertEqual(ai_story.segments[0].variant_idx, 0)
+        self.assertTrue(harness.cycle_retry_variant(ai_story, direction=-1))
+        self.assertEqual(ai_story.segments[0].variant_idx, 2)
+
+    def test_memory_index_sync_and_context_script_roles(self):
+        self.assertEqual(harness.resolve_context_limit(16384, 512), 512)
+        self.assertEqual(harness.resolve_context_limit(256, 512), 256)
+
+        mem_story = harness.Story(
+            id="mem_sync_story",
+            title="Memory Sync",
+            segments=[
+                harness.Segment(id="op", kind="opening", text="Start."),
+                harness.Segment(id="u1", kind="do", text="You walk."),
+                harness.Segment(id="a1", kind="ai", text="Wind blows."),
+            ],
+            memories=[
+                harness.MemoryItem(id="m_early", text="Started.", start_idx=0, end_idx=1),
+                harness.MemoryItem(id="m_late", text="Walked and felt wind.", start_idx=1, end_idx=3),
+            ],
+            last_summarized_count=3,
+            last_memory_bank_count=3,
+        )
+        self.assertTrue(harness.erase_last_segment(mem_story))
+        self.assertEqual(len(mem_story.segments), 2)
+        self.assertEqual(mem_story.last_summarized_count, 2)
+        self.assertEqual(mem_story.last_memory_bank_count, 2)
+        self.assertEqual([m.id for m in mem_story.memories], ["m_early"])
+
+        self.assertEqual(harness.erase_to_here(mem_story, "op"), 1)
+        self.assertEqual(len(mem_story.segments), 1)
+        self.assertEqual(mem_story.last_summarized_count, 1)
+
+        ctx_story = harness.Story(
+            id="ctx_roles_story",
+            title="Context Roles",
+            plot_essentials="Hero is tired.",
+            builtin_script={"enabled": True, "context": "return text;"},
+            segments=[
+                harness.Segment(id="op", kind="opening", text="Rain falls."),
+                harness.Segment(id="a1", kind="ai", text="A guard yawns."),
+                harness.Segment(id="u2", kind="do", text="You duck behind a cart."),
+            ],
+        )
+        with mock.patch(
+            "harness.run_js_hook",
+            side_effect=lambda **kw: {
+                "ok": True,
+                "text": kw["text"] + "\n[Tag: Stealth]",
+                "stop": False,
+                "state": {},
+                "storyCards": kw["story_cards"],
+                "quests": [],
+                "logs": [],
+            },
+        ):
+            ctx_plan = harness.build_context_plan(ctx_story, apply_context_scripts=True)
+        msgs = ctx_plan["messages"]
+        self.assertEqual([m["role"] for m in msgs], ["system", "user", "assistant", "user"])
+        self.assertIn("Hero is tired.", msgs[0]["content"])
+        self.assertNotIn("Hero is tired.", msgs[1]["content"])
+        self.assertIn("[Tag: Stealth]", msgs[-1]["content"])
+
+        scan_story = harness.Story(
+            id="scan_cards",
+            title="Scan Consistency",
+            settings=harness.StorySettings(context_length=4096, max_tokens=200),
+            story_cards=[
+                harness.StoryCard(id="recent_kw", title="Small", keys="recent", entry="Small active note."),
+                harness.StoryCard(id="old_kw", title="Huge Old Relic", keys="relic", entry=("Ancient gold artifact lore. " * 250)),
+            ],
+            segments=[
+                harness.Segment(id="seg0", kind="story", text="You spotted the relic long ago."),
+                *[harness.Segment(id=f"seg{i}", kind="story", text=f"Quiet room {i}.") for i in range(1, 6)],
+                harness.Segment(id="seg_last", kind="story", text="A recent clue shines."),
+            ],
+        )
+        scan_plan = harness.build_context_plan(scan_story, apply_context_scripts=False)
+        self.assertIn("1 triggered Story Card(s) omitted due to context budget.", scan_plan["warnings"])
+        card_sec = next(s for s in scan_plan["sections"] if s["key"] == "story_cards")
+        self.assertIn("1/2 triggered", card_sec["label"])
+
+        card_story = harness.Story(id="card_imp", title="Cards")
+        imp_res = harness.import_story_cards_aidungeon(
+            card_story,
+            [
+                {"title": "World Rule", "keys": "", "value": "Magic costs blood.", "isPinned": True},
+                {"title": "Knight Class", "keys": "", "value": "Starts with iron sword.", "useForCharacterCreation": True},
+                {"title": "Broken", "keys": "", "value": "Should be skipped."},
+            ],
+        )
+        self.assertEqual(imp_res["imported"], 2)
+        self.assertEqual(imp_res["skipped"], 1)
+        exported = harness.export_story_cards_aidungeon(card_story)
+        self.assertEqual(len(exported), 2)
+        self.assertTrue(all("id" in c and c["id"] for c in exported))
+
+        ws_story = harness.Story(
+            id="ws_ctx",
+            title="Whitespace & Sections",
+            ai_instructions="Custom GM rules.",
+            segments=[harness.Segment(id="ws1", kind="story", text="   \n\t  ")],
+            script_state={"memory": {"frontMemory": "Stay dramatic."}},
+        )
+        ws_plan = harness.build_context_plan(ws_story, apply_context_scripts=False, guide_text="Reveal the traitor.", retry_instructions="Make it shorter.")
+        self.assertNotIn("Custom GM rules.", ws_plan["messages"][-1]["content"])
+        sec_keys = {s["key"] for s in ws_plan["sections"]}
+        self.assertTrue({"front_memory", "guide_text", "retry_instructions"}.issubset(sec_keys))
+
+        tiny_story = harness.Story(
+            id="tiny_ctx",
+            title="Budget Exhausted",
+            ai_instructions="Custom GM rules.",
+            authors_note="Important note " * 40,
+            settings=harness.StorySettings(context_length=1024, max_tokens=900),
+            script_state={"memory": {"frontMemory": "Front " * 30}},
+        )
+        tiny_plan = harness.build_context_plan(tiny_story, apply_context_scripts=False)
+        self.assertNotIn("Custom GM rules.", tiny_plan["messages"][0]["content"])
+
+        mem_stop_story = harness.Story(
+            id="mem_stop",
+            title="Mem Stop",
+            settings=harness.StorySettings(memory_bank_enabled=True),
+            memories=[harness.MemoryItem(id="m1", text="Found the silver key in the cellar.", uses=0)],
+            segments=[harness.Segment(id="seg_m", kind="do", text="You inspect the cellar door.")],
+            builtin_script={"enabled": True, "context": "stop = true; text;"},
+        )
+        harness.build_chat_messages(mem_stop_story, apply_context_scripts=False)
+        self.assertEqual(mem_stop_story.memories[0].uses, 0)
+        with mock.patch("harness.run_js_hook", return_value={"ok": True, "text": "x", "stop": True, "logs": []}):
+            stop_plan = harness.build_context_plan(mem_stop_story, apply_context_scripts=True, bump_memory_uses=True)
+        self.assertTrue(stop_plan["script_stop"])
+        self.assertEqual(mem_stop_story.memories[0].uses, 0)
+        with mock.patch("harness.run_js_hook", return_value={"ok": True, "text": "x", "stop": False, "logs": []}):
+            go_plan = harness.build_context_plan(mem_stop_story, apply_context_scripts=True, bump_memory_uses=True)
+        self.assertFalse(go_plan["script_stop"])
+        self.assertEqual(mem_stop_story.memories[0].uses, 1)
+
+
+def _start_http_server(handler_cls) -> tuple[ThreadingHTTPServer, int, threading.Thread]:
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+    port = httpd.server_address[1]
+    thread = threading.Thread(
+        target=httpd.serve_forever,
+        kwargs={"poll_interval": 0.01},
+        daemon=True,
+    )
+    thread.start()
+    return httpd, port, thread
+
+
+_UNSET = object()
+
+
+def _check_node_permission() -> bool:
+    node_bin = shutil.which("node")
+    if not node_bin:
+        return False
+    try:
+        proc = subprocess.run(
+            [node_bin, "--permission", "-e", "1"],
+            capture_output=True,
+            timeout=3,
+        )
+        return proc.returncode == 0
+    except Exception:
+        return False
+
+
+_HAS_NODE_PERMISSION = _check_node_permission()
+
+
+class MockLLMServer:
+    """Reusable parameterized mock OpenAI-compatible / llama.cpp LLM server."""
+
+    def __init__(
+        self,
+        *,
+        models=_UNSET,
+        props=_UNSET,
+        slots=_UNSET,
+        health_ok: bool = True,
+        tokenize_fn=None,
+        chat_responder=None,
+        raw_sse_responder=None,
+        split_crlf: bool = False,
+        append_done: bool = True,
+    ):
+        self.models = [{"id": "mock-model"}] if models is _UNSET else models
+        self.props = (
+            {"default_generation_settings": {"n_ctx": 8192}}
+            if props is _UNSET
+            else props
+        )
+        self.slots = [{"n_ctx": 8192}] if slots is _UNSET else slots
+        self.health_ok = health_ok
+        self.tokenize_fn = tokenize_fn
+        self.chat_responder = chat_responder
+        self.raw_sse_responder = raw_sse_responder
+        self.split_crlf = split_crlf
+        self.append_done = append_done
+        self.requests: list[tuple[str, str, dict[str, str], object]] = []
+        self._lock = threading.Lock()
+        self._chat_calls = 0
+
+        outer = self
+
+        class _Handler(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                pass
+
+            def _send_json(self, status: int, payload: object) -> None:
+                raw = json.dumps(payload).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_GET(self):
+                path = self.path.split("?", 1)[0]
+                headers = {k.lower(): v for k, v in self.headers.items()}
+                with outer._lock:
+                    outer.requests.append(("GET", path, headers, None))
+                if path == "/health":
+                    if outer.health_ok:
+                        self._send_json(200, {"status": "ok"})
+                    else:
+                        self._send_json(503, {"status": "error"})
+                elif path == "/v1/models" and outer.models is not None:
+                    self._send_json(200, {"data": outer.models})
+                elif path == "/props" and outer.props is not None:
+                    self._send_json(200, outer.props)
+                elif path == "/slots" and outer.slots is not None:
+                    self._send_json(200, outer.slots)
+                else:
+                    self._send_json(404, {"error": "Not found"})
+
+            def do_POST(self):
+                path = self.path.split("?", 1)[0]
+                length = int(self.headers.get("Content-Length", "0"))
+                raw_body = self.rfile.read(length)
+                try:
+                    body = json.loads(raw_body.decode("utf-8")) if raw_body else {}
+                except Exception:
+                    body = raw_body.decode("utf-8", errors="replace")
+                headers = {k.lower(): v for k, v in self.headers.items()}
+                with outer._lock:
+                    outer.requests.append(("POST", path, headers, body))
+
+                if path == "/tokenize":
+                    if outer.tokenize_fn is not None:
+                        tokens = outer.tokenize_fn(body)
+                    else:
+                        content = body.get("content", "") if isinstance(body, dict) else ""
+                        tokens = list(range(len(str(content).split())))
+                    self._send_json(200, {"tokens": tokens})
+                    return
+
+                if path != "/v1/chat/completions":
+                    self._send_json(404, {"error": "Not found"})
+                    return
+
+                with outer._lock:
+                    call_idx = outer._chat_calls
+                    outer._chat_calls += 1
+
+                if outer.raw_sse_responder is not None:
+                    outer.raw_sse_responder(self, body, headers, call_idx)
+                    return
+
+                if outer.chat_responder is None:
+                    self._send_json(200, {"choices": [{"message": {"content": "Mock reply."}}]})
+                    return
+
+                res = outer.chat_responder(body, headers, call_idx)
+                if isinstance(res, tuple) and len(res) == 2 and isinstance(res[0], int):
+                    self._send_json(res[0], res[1])
+                    return
+                if isinstance(res, dict):
+                    self._send_json(200, res)
+                    return
+
+                sep = "\r\n\r\n" if outer.split_crlf else "\n\n"
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                saw_done = False
+                for item in res:
+                    if callable(item):
+                        item()
+                        continue
+                    if isinstance(item, str):
+                        if "[DONE]" in item:
+                            saw_done = True
+                        payload_bytes = item.encode("utf-8")
+                    else:
+                        payload_bytes = f"data: {json.dumps(item)}{sep}".encode("utf-8")
+                    try:
+                        if outer.split_crlf:
+                            for off in range(0, len(payload_bytes), 13):
+                                self.wfile.write(payload_bytes[off : off + 13])
+                                self.wfile.flush()
+                        else:
+                            self.wfile.write(payload_bytes)
+                            self.wfile.flush()
+                    except (BrokenPipeError, ConnectionResetError, OSError):
+                        return
+                if outer.append_done and not saw_done:
+                    try:
+                        self.wfile.write(f"data: [DONE]{sep}".encode("utf-8"))
+                        self.wfile.flush()
+                    except (BrokenPipeError, ConnectionResetError, OSError):
+                        pass
+
+        self.httpd, self.port, self.thread = _start_http_server(_Handler)
+        self.url = f"http://127.0.0.1:{self.port}"
+
+    def close(self) -> None:
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.thread.join(timeout=2.0)
+
+    def __enter__(self) -> "MockLLMServer":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+
+
+class _IsolatedStateMixin(unittest.TestCase):
+    _TEST_LLM_SENTINEL = "http://127.0.0.1:1"
+
+    @staticmethod
+    def _reset_global_runtime_state() -> None:
+        server._clear_llm_caches()
+        with server._generation_jobs_lock:
+            server._generation_jobs.clear()
+        with server._story_locks_guard:
+            server._story_locks.clear()
+            server._maintenance_inflight.clear()
+        with harness._ENTITY_LOCK_GUARD:
+            harness._SCRIPT_LOCKS.clear()
+            harness._SCENARIO_LOCKS.clear()
+
     def setUp(self):
         self.tmp = TemporaryDirectory()
+        self.tmpdir = self.tmp
         self.orig_stories_dir = harness.STORIES_DIR
         self.orig_scenarios_dir = harness.SCENARIOS_DIR
         self.orig_scripts_dir = harness.SCRIPTS_DIR
-        self.orig_auto_tag = server._auto_tag_imported_scenario
-        server._auto_tag_imported_scenario = lambda sc: sc
+        self.orig_tag_library_path = harness.TAG_LIBRARY_PATH
+        self.orig_logs_dir = server.LOGS_DIR
+        self.orig_llm_env = {
+            k: os.environ.get(k) for k in ("LLM_URL", "LLM_API_KEY", "LLM_MODEL")
+        }
+        self.orig_server_llm_url = server.LLM_URL
+        self.orig_boot_llm_url = server._BOOT_LLM_URL
+
+        os.environ["LLM_URL"] = self._TEST_LLM_SENTINEL
+        os.environ.pop("LLM_API_KEY", None)
+        os.environ.pop("LLM_MODEL", None)
+        server.LLM_URL = self._TEST_LLM_SENTINEL
+        server._BOOT_LLM_URL = self._TEST_LLM_SENTINEL
+
         harness.STORIES_DIR = Path(self.tmp.name) / "stories"
         harness.SCENARIOS_DIR = Path(self.tmp.name) / "scenarios"
         harness.SCRIPTS_DIR = Path(self.tmp.name) / "scripts"
-        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.RPGRequestHandler)
-        self.port = self.httpd.server_address[1]
-        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
-        self.thread.start()
+        harness.TAG_LIBRARY_PATH = Path(self.tmp.name) / "tag_library.json"
+        server.LOGS_DIR = Path(self.tmp.name) / "logs"
+        self._reset_global_runtime_state()
 
     def tearDown(self):
-        self.httpd.shutdown()
-        self.httpd.server_close()
+        self._reset_global_runtime_state()
+        server.LLM_URL = self.orig_server_llm_url
+        server._BOOT_LLM_URL = self.orig_boot_llm_url
+        for k, v in self.orig_llm_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
         harness.STORIES_DIR = self.orig_stories_dir
         harness.SCENARIOS_DIR = self.orig_scenarios_dir
         harness.SCRIPTS_DIR = self.orig_scripts_dir
-        server._auto_tag_imported_scenario = self.orig_auto_tag
+        harness.TAG_LIBRARY_PATH = self.orig_tag_library_path
+        server.LOGS_DIR = self.orig_logs_dir
         self.tmp.cleanup()
+
+
+class TestServerAPI(_IsolatedStateMixin):
+    def setUp(self):
+        super().setUp()
+        self.orig_auto_tag = server._auto_tag_imported_scenario
+        server._auto_tag_imported_scenario = lambda sc: sc
+        self.httpd, self.port, self.thread = _start_http_server(server.RPGRequestHandler)
+
+    def tearDown(self):
+        with server._generation_jobs_lock:
+            active_jobs = list(server._generation_jobs.values())
+        for job in active_jobs:
+            job.cancel_event.set()
+            with job.cond:
+                job.cond.wait_for(lambda: job.done, timeout=2.0)
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            with server._story_locks_guard:
+                if not server._maintenance_inflight:
+                    break
+            time.sleep(0.01)
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.thread.join(timeout=2.0)
+        server._auto_tag_imported_scenario = self.orig_auto_tag
+        super().tearDown()
 
     def _req(self, method: str, path: str, body: dict | None = None):
         data = json.dumps(body).encode("utf-8") if body is not None else None
@@ -202,64 +795,45 @@ class TestServerAPI(unittest.TestCase):
     def test_generate_sse_streaming_with_mock_llm(self):
         captured_payloads = []
 
-        class MockLLMHandler(BaseHTTPRequestHandler):
-            def log_message(self, format, *args):
-                pass
+        def responder(body, headers, call_idx):
+            captured_payloads.append(body)
+            return [
+                {"choices": [{"delta": {"content": "The bucket "}}]},
+                {"choices": [{"delta": {"content": "clatters loudly."}}]},
+            ]
 
-            def do_POST(self):
-                length = int(self.headers.get("Content-Length", "0"))
-                body = json.loads(self.rfile.read(length).decode("utf-8"))
-                captured_payloads.append(body)
-                self.send_response(200)
-                self.send_header("Content-Type", "text/event-stream")
-                self.end_headers()
-                chunks = [
-                    {"choices": [{"delta": {"content": "The bucket "}}]},
-                    {"choices": [{"delta": {"content": "clatters loudly."}}]},
-                ]
-                for c in chunks:
-                    self.wfile.write(f"data: {json.dumps(c)}\n\n".encode("utf-8"))
-                self.wfile.write(b"data: [DONE]\n\n")
-                self.wfile.flush()
-
-        mock_llm = ThreadingHTTPServer(("127.0.0.1", 0), MockLLMHandler)
-        mock_port = mock_llm.server_address[1]
-        mock_thread = threading.Thread(target=mock_llm.serve_forever, daemon=True)
-        mock_thread.start()
         orig_llm_url = server.LLM_URL
-        server.LLM_URL = f"http://127.0.0.1:{mock_port}"
+        with MockLLMServer(chat_responder=responder) as mock_llm:
+            server.LLM_URL = mock_llm.url
+            try:
+                _, created = self._req("POST", "/api/stories", {"scenario_id": "tavern"})
+                story_id = created["story"]["id"]
 
-        try:
-            _, created = self._req("POST", "/api/stories", {"scenario_id": "tavern"})
-            story_id = created["story"]["id"]
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{self.port}/api/stories/{story_id}/generate",
+                    data=json.dumps({"mode": "do", "text": "kick the bucket"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    raw_sse = resp.read().decode("utf-8")
 
-            req = urllib.request.Request(
-                f"http://127.0.0.1:{self.port}/api/stories/{story_id}/generate",
-                data=json.dumps({"mode": "do", "text": "kick the bucket"}).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
-                method="POST",
-            )
-            with urllib.request.urlopen(req, timeout=5) as resp:
-                raw_sse = resp.read().decode("utf-8")
+                self.assertEqual(
+                    captured_payloads[0]["chat_template_kwargs"],
+                    {"enable_thinking": False},
+                )
+                self.assertIn("event: user_segment", raw_sse)
+                self.assertIn("You kick the bucket.", raw_sse)
+                self.assertIn("event: token", raw_sse)
+                self.assertIn("The bucket ", raw_sse)
+                self.assertIn("event: done", raw_sse)
 
-            self.assertEqual(
-                captured_payloads[0]["chat_template_kwargs"],
-                {"enable_thinking": False},
-            )
-            self.assertIn("event: user_segment", raw_sse)
-            self.assertIn("You kick the bucket.", raw_sse)
-            self.assertIn("event: token", raw_sse)
-            self.assertIn("The bucket ", raw_sse)
-            self.assertIn("event: done", raw_sse)
-
-            _, updated = self._req("GET", f"/api/stories/{story_id}")
-            kinds = [s["kind"] for s in updated["story"]["segments"]]
-            self.assertEqual(kinds[-2:], ["do", "ai"])
-            self.assertEqual(updated["story"]["segments"][-1]["text"], "The bucket clatters loudly.")
-        finally:
-            server.LLM_URL = orig_llm_url
-            mock_llm.shutdown()
-            mock_llm.server_close()
+                _, updated = self._req("GET", f"/api/stories/{story_id}")
+                kinds = [s["kind"] for s in updated["story"]["segments"]]
+                self.assertEqual(kinds[-2:], ["do", "ai"])
+                self.assertEqual(updated["story"]["segments"][-1]["text"], "The bucket clatters loudly.")
+            finally:
+                server.LLM_URL = orig_llm_url
 
     def test_story_cards_trigger_and_context_viewer(self):
         _, created = self._req("POST", "/api/stories", {"scenario_id": "tavern"})
@@ -482,41 +1056,26 @@ class TestServerAPI(unittest.TestCase):
         self.assertIn("Status OK", raw_sse)
 
         # Mock LLM to verify output modifier runs on AI output
-        class MockLLMHandler(BaseHTTPRequestHandler):
-            def log_message(self, format, *args):
-                pass
-
-            def do_POST(self):
-                length = int(self.headers.get("Content-Length", "0"))
-                self.rfile.read(length)
-                self.send_response(200)
-                self.send_header("Content-Type", "text/event-stream")
-                self.end_headers()
-                chunk = {"choices": [{"delta": {"content": "You are not afraid."}}]}
-                self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode("utf-8"))
-                self.wfile.write(b"data: [DONE]\n\n")
-                self.wfile.flush()
-
-        mock_llm = ThreadingHTTPServer(("127.0.0.1", 0), MockLLMHandler)
-        mock_thread = threading.Thread(target=mock_llm.serve_forever, daemon=True)
-        mock_thread.start()
         orig_llm_url = server.LLM_URL
-        server.LLM_URL = f"http://127.0.0.1:{mock_llm.server_address[1]}"
-        try:
-            req2 = urllib.request.Request(
-                f"http://127.0.0.1:{self.port}/api/stories/{story_id}/generate",
-                data=json.dumps({}).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
-                method="POST",
-            )
-            with urllib.request.urlopen(req2, timeout=5) as resp:
-                resp.read()
-            _, final_story = self._req("GET", f"/api/stories/{story_id}")
-            self.assertEqual(final_story["story"]["segments"][-1]["text"], "You are afraid.")
-        finally:
-            server.LLM_URL = orig_llm_url
-            mock_llm.shutdown()
-            mock_llm.server_close()
+        with MockLLMServer(
+            chat_responder=lambda body, headers, idx: [
+                {"choices": [{"delta": {"content": "You are not afraid."}}]}
+            ]
+        ) as mock_llm:
+            server.LLM_URL = mock_llm.url
+            try:
+                req2 = urllib.request.Request(
+                    f"http://127.0.0.1:{self.port}/api/stories/{story_id}/generate",
+                    data=json.dumps({}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req2, timeout=5) as resp:
+                    resp.read()
+                _, final_story = self._req("GET", f"/api/stories/{story_id}")
+                self.assertEqual(final_story["story"]["segments"][-1]["text"], "You are afraid.")
+            finally:
+                server.LLM_URL = orig_llm_url
 
     def test_import_aidungeon_metadata_json(self):
         raw = {
@@ -737,54 +1296,46 @@ class TestServerAPI(unittest.TestCase):
     def test_memory_maintenance_mock_llm(self):
         prompts_seen = []
 
-        class MockMemoryLLM(BaseHTTPRequestHandler):
-            def log_message(self, format, *args):
-                pass
+        def responder(body, headers, call_idx):
+            self.assertFalse(body.get("stream", True))
+            prompts_seen.append(body["messages"][-1]["content"])
+            if call_idx < 2:
+                reply = "The traveler unlocked the iron grate. A brass owl warned of rising tides."
+            else:
+                reply = "You unlocked the grate below the lighthouse as a brass owl warned of rising tides."
+            return {"choices": [{"message": {"content": reply}}]}
 
-            def do_POST(self):
-                length = int(self.headers.get("Content-Length", "0"))
-                body = json.loads(self.rfile.read(length).decode("utf-8"))
-                prompts_seen.append(body["messages"][-1]["content"])
-                if "Compress RPG events" in body["messages"][-2]["content"]:
-                    reply = "The traveler unlocked the iron grate. A brass owl warned of rising tides."
-                else:
-                    reply = "You unlocked the grate below the lighthouse as a brass owl warned of rising tides."
-                payload = json.dumps({"choices": [{"message": {"content": reply}}]}).encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(payload)))
-                self.end_headers()
-                self.wfile.write(payload)
-
-        llm = ThreadingHTTPServer(("127.0.0.1", 0), MockMemoryLLM)
-        llm_thread = threading.Thread(target=llm.serve_forever, daemon=True)
-        llm_thread.start()
         old_llm = server.LLM_URL
-        server.LLM_URL = f"http://127.0.0.1:{llm.server_address[1]}"
-        try:
-            st, created = self._req("POST", "/api/stories", {"scenario_id": "tavern"})
-            self.assertEqual(st, 201)
-            story_id = created["story"]["id"]
-            # Toggle Memory Bank + Auto Summarization on and append 17 actions (18 total segs -> 2 Memory Bank chunks + Auto Summary)
-            self._req(
-                "PATCH",
-                f"/api/stories/{story_id}",
-                {"settings": {"memory_bank_enabled": True, "auto_summarize": True}},
-            )
-            for i in range(17):
-                self._req("POST", f"/api/stories/{story_id}/append", {"mode": "do", "text": f"inspect rune {i}"})
+        with MockLLMServer(chat_responder=responder) as llm:
+            server.LLM_URL = llm.url
+            try:
+                st, created = self._req("POST", "/api/stories", {"scenario_id": "tavern"})
+                self.assertEqual(st, 201)
+                story_id = created["story"]["id"]
+                # Toggle Memory Bank + Auto Summarization on and append 17 actions (18 total segs -> 2 Memory Bank chunks + Auto Summary)
+                self._req(
+                    "PATCH",
+                    f"/api/stories/{story_id}",
+                    {"settings": {"memory_bank_enabled": True, "auto_summarize": True}},
+                )
+                for i in range(17):
+                    self._req("POST", f"/api/stories/{story_id}/append", {"mode": "do", "text": f"inspect rune {i}"})
 
-            server._run_memory_maintenance(story_id)
-            _, after = self._req("GET", f"/api/stories/{story_id}")
-            story = after["story"]
-            self.assertEqual(len(story["memories"]), 2)
-            self.assertIn("brass owl", story["memories"][0]["text"])
-            self.assertIn("brass owl", story["story_summary"])
-            self.assertEqual(len(prompts_seen), 3)
-        finally:
-            server.LLM_URL = old_llm
-            llm.shutdown()
-            llm.server_close()
+                server._run_memory_maintenance(story_id)
+                _, after = self._req("GET", f"/api/stories/{story_id}")
+                story = after["story"]
+                self.assertEqual(len(story["memories"]), 2)
+                self.assertEqual(story["memories"][0]["start_idx"], 0)
+                self.assertEqual(story["memories"][0]["end_idx"], 6)
+                self.assertEqual(story["memories"][1]["start_idx"], 6)
+                self.assertEqual(story["memories"][1]["end_idx"], 12)
+                self.assertEqual(story["last_memory_bank_count"], 12)
+                self.assertGreater(story["last_summarized_count"], 0)
+                self.assertIn("brass owl", story["memories"][0]["text"])
+                self.assertIn("brass owl", story["story_summary"])
+                self.assertEqual(len(prompts_seen), 3)
+            finally:
+                server.LLM_URL = old_llm
 
     def test_import_url_and_character_creator_parity(self):
         # 1. Validation error when URL is empty
@@ -897,6 +1448,9 @@ class TestServerAPI(unittest.TestCase):
             qs = qs_res["story"]
             self.assertEqual(len([c for c in qs["story_cards"] if c["is_pinned"]]), 2)
             self.assertIn("CHARACTER INFORMATION", qs["plot_essentials"])
+            self.assertIn("wizards for ", qs["world_description"])
+            self.assertNotIn("${character.name}", qs["world_description"])
+            self.assertNotIn("${character.gender}", qs["world_description"])
         finally:
             server.fetch_aidungeon_url_payload = orig_fetch
 
@@ -920,153 +1474,127 @@ class TestServerAPI(unittest.TestCase):
     def test_guide_mode_and_retry_with_changes_sse(self):
         seen_payloads = []
 
-        class MockGuideLLM(BaseHTTPRequestHandler):
-            def log_message(self, format, *args):
-                pass
+        def responder(body, headers, call_idx):
+            seen_payloads.append(body)
+            reply = "A raven drops a silver key." if call_idx == 0 else "A golden owl drops a brass key."
+            return [
+                {"choices": [{"delta": {"content": reply}}]},
+                {"choices": [{"delta": {}, "finish_reason": "stop"}]},
+            ]
 
-            def do_POST(self):
-                length = int(self.headers.get("Content-Length", "0"))
-                body = json.loads(self.rfile.read(length).decode("utf-8"))
-                seen_payloads.append(body)
-                self.send_response(200)
-                self.send_header("Content-Type", "text/event-stream")
-                self.end_headers()
-                reply = "A raven drops a silver key." if len(seen_payloads) == 1 else "A golden owl drops a brass key."
-                chunks = [
-                    {"choices": [{"delta": {"content": reply}}]},
-                    {"choices": [{"delta": {}, "finish_reason": "stop"}]},
-                ]
-                for c in chunks:
-                    self.wfile.write(f"data: {json.dumps(c)}\n\n".encode("utf-8"))
-                self.wfile.write(b"data: [DONE]\n\n")
-                self.wfile.flush()
-
-        llm = ThreadingHTTPServer(("127.0.0.1", 0), MockGuideLLM)
-        t = threading.Thread(target=llm.serve_forever, daemon=True)
-        t.start()
         old_llm = server.LLM_URL
-        server.LLM_URL = f"http://127.0.0.1:{llm.server_address[1]}"
-        try:
-            st, created = self._req("POST", "/api/stories", {"scenario_id": "tavern"})
-            self.assertEqual(st, 201)
-            story_id = created["story"]["id"]
-            init_count = len(created["story"]["segments"])
+        with MockLLMServer(chat_responder=responder) as llm:
+            server.LLM_URL = llm.url
+            try:
+                st, created = self._req("POST", "/api/stories", {"scenario_id": "tavern"})
+                self.assertEqual(st, 201)
+                story_id = created["story"]["id"]
+                init_count = len(created["story"]["segments"])
 
-            # Guide mode triggers AI response with guidance without adding a visible user prose segment
-            req1 = urllib.request.Request(
-                f"http://127.0.0.1:{self.port}/api/stories/{story_id}/generate",
-                data=json.dumps({"mode": "guide", "text": "Introduce a mysterious raven"}).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
-                method="POST",
-            )
-            with urllib.request.urlopen(req1, timeout=5) as resp:
-                resp.read()
+                # Guide mode triggers AI response with guidance without adding a visible user prose segment
+                req1 = urllib.request.Request(
+                    f"http://127.0.0.1:{self.port}/api/stories/{story_id}/generate",
+                    data=json.dumps({"mode": "guide", "text": "Introduce a mysterious raven"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req1, timeout=5) as resp:
+                    resp.read()
 
-            _, after_guide = self._req("GET", f"/api/stories/{story_id}")
-            s1 = after_guide["story"]
-            self.assertEqual(len(s1["segments"]), init_count + 1)
-            self.assertEqual(s1["segments"][-1]["kind"], "ai")
-            self.assertIn("Player Guidance", seen_payloads[0]["messages"][-1]["content"])
-            self.assertEqual(s1["last_generation_context"]["guide_text"], "Introduce a mysterious raven")
+                _, after_guide = self._req("GET", f"/api/stories/{story_id}")
+                s1 = after_guide["story"]
+                self.assertEqual(len(s1["segments"]), init_count + 1)
+                self.assertEqual(s1["segments"][-1]["kind"], "ai")
+                self.assertIn("Player Guidance", seen_payloads[0]["messages"][-1]["content"])
+                self.assertEqual(s1["last_generation_context"]["guide_text"], "Introduce a mysterious raven")
 
-            # Retry with changes pops old AI segment and passes revision note + previous draft
-            req2 = urllib.request.Request(
-                f"http://127.0.0.1:{self.port}/api/stories/{story_id}/generate",
-                data=json.dumps({"retry": True, "retry_instructions": "Make it a golden owl instead"}).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
-                method="POST",
-            )
-            with urllib.request.urlopen(req2, timeout=5) as resp:
-                resp.read()
+                # Retry with changes pops old AI segment and passes revision note + previous draft
+                req2 = urllib.request.Request(
+                    f"http://127.0.0.1:{self.port}/api/stories/{story_id}/generate",
+                    data=json.dumps({"retry": True, "retry_instructions": "Make it a golden owl instead"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req2, timeout=5) as resp:
+                    resp.read()
 
-            _, after_retry = self._req("GET", f"/api/stories/{story_id}")
-            s2 = after_retry["story"]
-            self.assertEqual(len(s2["segments"]), init_count + 1)
-            self.assertIn("golden owl", s2["segments"][-1]["text"])
-            last_msg = seen_payloads[1]["messages"][-1]["content"]
-            self.assertIn("Make it a golden owl instead", last_msg)
-            self.assertIn("A raven drops a silver key.", last_msg)
+                _, after_retry = self._req("GET", f"/api/stories/{story_id}")
+                s2 = after_retry["story"]
+                self.assertEqual(len(s2["segments"]), init_count + 1)
+                self.assertIn("golden owl", s2["segments"][-1]["text"])
+                last_msg = seen_payloads[1]["messages"][-1]["content"]
+                self.assertIn("Make it a golden owl instead", last_msg)
+                self.assertIn("A raven drops a silver key.", last_msg)
 
-            # Retry Stack stores both variants and cycles cleanly
-            self.assertEqual(len(s2["segments"][-1]["variants"]), 2)
-            self.assertEqual(s2["segments"][-1]["variant_idx"], 1)
-            st, cyc = self._req("POST", f"/api/stories/{story_id}/retry-cycle", {"direction": -1})
-            self.assertEqual(st, 200)
-            self.assertTrue(cyc["changed"])
-            self.assertEqual(cyc["story"]["segments"][-1]["text"], "A raven drops a silver key.")
-            self.assertEqual(cyc["story"]["segments"][-1]["variant_idx"], 0)
+                # Retry Stack stores both variants and cycles cleanly
+                self.assertEqual(len(s2["segments"][-1]["variants"]), 2)
+                self.assertEqual(s2["segments"][-1]["variant_idx"], 1)
+                st, cyc = self._req("POST", f"/api/stories/{story_id}/retry-cycle", {"direction": -1})
+                self.assertEqual(st, 200)
+                self.assertTrue(cyc["changed"])
+                self.assertEqual(cyc["story"]["segments"][-1]["text"], "A raven drops a silver key.")
+                self.assertEqual(cyc["story"]["segments"][-1]["variant_idx"], 0)
 
-            # Erase pops last action and is undoable
-            st, er = self._req("POST", f"/api/stories/{story_id}/erase", {})
-            self.assertEqual(st, 200)
-            self.assertTrue(er["erased"])
-            self.assertEqual(len(er["story"]["segments"]), init_count)
-            st, un = self._req("POST", f"/api/stories/{story_id}/undo", {})
-            self.assertEqual(st, 200)
-            self.assertTrue(un["undone"])
-            self.assertEqual(len(un["story"]["segments"]), init_count + 1)
+                # Erase pops last action and is undoable
+                st, er = self._req("POST", f"/api/stories/{story_id}/erase", {})
+                self.assertEqual(st, 200)
+                self.assertTrue(er["erased"])
+                self.assertEqual(len(er["story"]["segments"]), init_count)
+                st, un = self._req("POST", f"/api/stories/{story_id}/undo", {})
+                self.assertEqual(st, 200)
+                self.assertTrue(un["undone"])
+                self.assertEqual(len(un["story"]["segments"]), init_count + 1)
 
-            # GET /api/scripts works cleanly (no NameError regression)
-            st, scripts_list = self._req("GET", "/api/scripts")
-            self.assertEqual(st, 200)
-            self.assertIsInstance(scripts_list["scripts"], list)
+                # GET /api/scripts works cleanly (no NameError regression)
+                st, scripts_list = self._req("GET", "/api/scripts")
+                self.assertEqual(st, 200)
+                self.assertIsInstance(scripts_list["scripts"], list)
 
-            # Presence/frequency penalty forwarding
-            self._req(
-                "PATCH",
-                f"/api/stories/{story_id}",
-                {"settings": {"presence_penalty": 0.4, "frequency_penalty": 0.25}},
-            )
-            req3 = urllib.request.Request(
-                f"http://127.0.0.1:{self.port}/api/stories/{story_id}/generate",
-                data=json.dumps({}).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
-                method="POST",
-            )
-            with urllib.request.urlopen(req3, timeout=5) as resp:
-                resp.read()
-            self.assertAlmostEqual(seen_payloads[-1]["presence_penalty"], 0.4)
-            self.assertAlmostEqual(seen_payloads[-1]["frequency_penalty"], 0.25)
-        finally:
-            server.LLM_URL = old_llm
-            llm.shutdown()
-            llm.server_close()
+                # Presence/frequency penalty forwarding
+                self._req(
+                    "PATCH",
+                    f"/api/stories/{story_id}",
+                    {"settings": {"presence_penalty": 0.4, "frequency_penalty": 0.25}},
+                )
+                req3 = urllib.request.Request(
+                    f"http://127.0.0.1:{self.port}/api/stories/{story_id}/generate",
+                    data=json.dumps({}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req3, timeout=5) as resp:
+                    resp.read()
+                self.assertAlmostEqual(seen_payloads[-1]["presence_penalty"], 0.4)
+                self.assertAlmostEqual(seen_payloads[-1]["frequency_penalty"], 0.25)
+            finally:
+                server.LLM_URL = old_llm
 
     def test_generate_story_card_entry_mock_llm(self):
-        class MockCardLLM(BaseHTTPRequestHandler):
-            def log_message(self, format, *args):
-                pass
-
-            def do_POST(self):
-                payload = json.dumps({
-                    "choices": [{"message": {"content": "Captain Veyra commands the Silver Gale."}}]
-                }).encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(payload)))
-                self.end_headers()
-                self.wfile.write(payload)
-
-        llm = ThreadingHTTPServer(("127.0.0.1", 0), MockCardLLM)
-        t = threading.Thread(target=llm.serve_forever, daemon=True)
-        t.start()
         old_llm = server.LLM_URL
-        server.LLM_URL = f"http://127.0.0.1:{llm.server_address[1]}"
-        try:
-            st, created = self._req("POST", "/api/stories", {"scenario_id": "tavern"})
-            self.assertEqual(st, 201)
-            story_id = created["story"]["id"]
-            st, res = self._req(
-                "POST",
-                f"/api/stories/{story_id}/cards/generate",
-                {"title": "Captain Veyra", "card_type": "Character", "wrap": "[]"},
-            )
-            self.assertEqual(st, 200)
-            self.assertEqual(res["entry"], "[Captain Veyra commands the Silver Gale.]")
-        finally:
-            server.LLM_URL = old_llm
-            llm.shutdown()
-            llm.server_close()
+        with MockLLMServer(
+            chat_responder=lambda body, headers, idx: {
+                "choices": [{"message": {"content": "Captain Veyra commands the Silver Gale."}}]
+            }
+        ) as llm:
+            server.LLM_URL = llm.url
+            try:
+                st, created = self._req("POST", "/api/stories", {"scenario_id": "tavern"})
+                self.assertEqual(st, 201)
+                story_id = created["story"]["id"]
+                st, res = self._req(
+                    "POST",
+                    f"/api/stories/{story_id}/cards/generate",
+                    {"title": "Captain Veyra", "card_type": "Character", "wrap": "[]"},
+                )
+                self.assertEqual(st, 200)
+                self.assertEqual(res["entry"], "[Captain Veyra commands the Silver Gale.]")
+                post_reqs = [r for r in llm.requests if r[0] == "POST"]
+                self.assertEqual(len(post_reqs), 1)
+                self.assertEqual(post_reqs[0][1], "/v1/chat/completions")
+                self.assertFalse(post_reqs[0][3].get("stream", True))
+                self.assertIn("Captain Veyra", json.dumps(post_reqs[0][3]["messages"]))
+            finally:
+                server.LLM_URL = old_llm
 
     def test_nested_multiple_choice_inheritance_and_dedup(self):
         # Root -> Branch (era, cards, plot_essentials) -> Leaf (mage class, inherits cards, overrides opening)
@@ -1078,6 +1606,9 @@ class TestServerAPI(unittest.TestCase):
                 "scenario_type": "multiple_choice",
                 "plot_essentials": "World rule: Mana shapes all.",
                 "ai_instructions": "Root instructions.",
+                "story_cards": [
+                    {"id": "c_root", "title": "Root Lore", "card_type": "Concept", "keys": "mana", "entry": "Mana flows everywhere."}
+                ],
                 "choices": [
                     {
                         "id": "era_ash",
@@ -1098,6 +1629,9 @@ class TestServerAPI(unittest.TestCase):
                                         "id": "origin_noble",
                                         "label": "Exiled Noble Pyromancer",
                                         "description": "Start as an exiled court mage.",
+                                        "story_cards": [
+                                            {"id": "c_leaf", "title": "Pyro Crest", "card_type": "Item", "keys": "crest", "entry": "Signet of the ember court."}
+                                        ],
                                     }
                                 ],
                             }
@@ -1128,8 +1662,10 @@ class TestServerAPI(unittest.TestCase):
         # Inherited branch story cards + authors_note + deduplicated plot_essentials
         self.assertEqual(story["authors_note"], "Gritty dark fantasy.")
         self.assertEqual(story["ai_instructions"], "Root instructions.")
-        self.assertEqual(len(story["story_cards"]), 1)
-        self.assertEqual(story["story_cards"][0]["title"], "Ash Ward")
+        self.assertEqual(
+            [c["title"] for c in story["story_cards"]],
+            ["Root Lore", "Ash Ward", "Pyro Crest"],
+        )
         self.assertEqual(story["plot_essentials"].count("World rule: Mana shapes all."), 1)
         self.assertIn("Era: The sky is always ember-lit.", story["plot_essentials"])
 
@@ -1171,16 +1707,16 @@ class TestServerAPI(unittest.TestCase):
         self.assertIn("> You inspect the bar.", plan["messages"][-1]["content"])
         self.assertGreater(plan["reserved_response_tokens"], 0)
 
-        # Trigger context warning by shrinking context_length below total needed tokens with extra cards
-        story.settings.context_length = 260
+        # Trigger context warning at minimum valid context_length (1024) with large pinned cards
+        story.settings.context_length = 1024
         story.settings.max_tokens = 120
-        for i in range(6):
+        for i in range(8):
             story.story_cards.append(
                 harness.StoryCard(
                     id=f"sc_w_{i}",
                     title=f"Lore {i}",
                     keys="bar",
-                    entry=" ".join([f"detail{i}"] * 60),
+                    entry=" ".join([f"detail{i}"] * 120),
                     is_pinned=True,
                 )
             )
@@ -1191,51 +1727,33 @@ class TestServerAPI(unittest.TestCase):
         self.assertGreater(report.get("reserved_response_tokens", 0), 0)
 
         # 3. Verify SSE generation records removed_context when model repeats previous sentence
-        seen = []
-
-        class MockRepeatLLM(BaseHTTPRequestHandler):
-            def log_message(self, format, *args):
-                pass
-
-            def do_POST(self):
-                length = int(self.headers.get("Content-Length", "0"))
-                _ = self.rfile.read(length)
-                self.send_response(200)
-                self.send_header("Content-Type", "text/event-stream")
-                self.end_headers()
-                reply = '> You say, "Any news tonight?" The barkeep leans closer.'
-                chunk = {"choices": [{"delta": {"content": reply}}]}
-                self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode("utf-8"))
-                self.wfile.write(b'data: {"choices": [{"delta": {}, "finish_reason": "stop"}]}\n\n')
-                self.wfile.write(b"data: [DONE]\n\n")
-                self.wfile.flush()
-
-        llm = ThreadingHTTPServer(("127.0.0.1", 0), MockRepeatLLM)
-        t = threading.Thread(target=llm.serve_forever, daemon=True)
-        t.start()
         old_llm = server.LLM_URL
-        server.LLM_URL = f"http://127.0.0.1:{llm.server_address[1]}"
-        try:
-            story.settings.context_length = 98304
-            harness.save_story(story)
-            req = urllib.request.Request(
-                f"http://127.0.0.1:{self.port}/api/stories/{story_id}/generate",
-                data=json.dumps({}).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
-                method="POST",
-            )
-            with urllib.request.urlopen(req, timeout=5) as resp:
-                resp.read()
-            _, after = self._req("GET", f"/api/stories/{story_id}")
-            lgc = after["story"]["last_generation_context"]
-            self.assertEqual(after["story"]["segments"][-1]["text"], "The barkeep leans closer.")
-            self.assertIn('> You say, "Any news tonight?"', lgc["removed_context"])
-            self.assertIn("warnings", lgc)
-            self.assertIn("reserved_response_tokens", lgc)
-        finally:
-            server.LLM_URL = old_llm
-            llm.shutdown()
-            llm.server_close()
+        with MockLLMServer(
+            chat_responder=lambda body, headers, idx: [
+                {"choices": [{"delta": {"content": '> You say, "Any news tonight?" The barkeep leans closer.'}}]},
+                {"choices": [{"delta": {}, "finish_reason": "stop"}]},
+            ]
+        ) as llm:
+            server.LLM_URL = llm.url
+            try:
+                story.settings.context_length = 98304
+                harness.save_story(story)
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{self.port}/api/stories/{story_id}/generate",
+                    data=json.dumps({}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    resp.read()
+                _, after = self._req("GET", f"/api/stories/{story_id}")
+                lgc = after["story"]["last_generation_context"]
+                self.assertEqual(after["story"]["segments"][-1]["text"], "The barkeep leans closer.")
+                self.assertIn('> You say, "Any news tonight?"', lgc["removed_context"])
+                self.assertIn("warnings", lgc)
+                self.assertIn("reserved_response_tokens", lgc)
+            finally:
+                server.LLM_URL = old_llm
 
     def test_global_ai_settings_persistence(self):
         # Default settings can be inspected and updated globally
@@ -1274,48 +1792,16 @@ class TestServerAPI(unittest.TestCase):
         self.assertEqual(created2["story"]["settings"]["context_length"], 16384)
 
     def test_endpoint_switching_and_auth_header(self):
-        seen_auth = []
-        seen_paths = []
-        seen_payloads = []
-
-        class MockCloudLLM(BaseHTTPRequestHandler):
-            def log_message(self, format, *args):
-                pass
-
-            def do_GET(self):
-                seen_auth.append(self.headers.get("Authorization"))
-                seen_paths.append(self.path)
-                if self.path == "/v1/models":
-                    payload = json.dumps({"data": [{"id": "solo-model-v1"}]}).encode("utf-8")
-                    self.send_response(200)
-                    self.send_header("Content-Type", "application/json")
-                    self.send_header("Content-Length", str(len(payload)))
-                    self.end_headers()
-                    self.wfile.write(payload)
-                    return
-                self.send_response(404)
-                self.end_headers()
-
-            def do_POST(self):
-                seen_auth.append(self.headers.get("Authorization"))
-                seen_paths.append(self.path)
-                length = int(self.headers.get("Content-Length", "0"))
-                body = json.loads(self.rfile.read(length).decode("utf-8"))
-                seen_payloads.append(body)
-                self.send_response(200)
-                self.send_header("Content-Type", "text/event-stream")
-                self.end_headers()
-                chunk = {"choices": [{"delta": {"content": "The cloud model replies."}}]}
-                self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode("utf-8"))
-                self.wfile.write(b'data: {"choices": [{"delta": {}, "finish_reason": "stop"}]}\n\n')
-                self.wfile.write(b"data: [DONE]\n\n")
-                self.wfile.flush()
-
-        llm = ThreadingHTTPServer(("127.0.0.1", 0), MockCloudLLM)
-        t = threading.Thread(target=llm.serve_forever, daemon=True)
-        t.start()
-        try:
-            base_v1 = f"http://127.0.0.1:{llm.server_address[1]}/v1"
+        with MockLLMServer(
+            models=[{"id": "solo-model-v1"}],
+            props=None,
+            slots=None,
+            chat_responder=lambda body, headers, idx: [
+                {"choices": [{"delta": {"content": "The cloud model replies."}}]},
+                {"choices": [{"delta": {}, "finish_reason": "stop"}]},
+            ],
+        ) as llm:
+            base_v1 = f"{llm.url}/v1"
 
             # Verify /api/llm/models queries /v1/models cleanly without double /v1/v1
             st, mres = self._req(
@@ -1325,6 +1811,8 @@ class TestServerAPI(unittest.TestCase):
             )
             self.assertEqual(st, 200)
             self.assertEqual(mres["models"], ["solo-model-v1"])
+            seen_paths = [p for _, p, _, _ in llm.requests]
+            seen_auth = [h.get("authorization") for _, _, h, _ in llm.requests]
             self.assertIn("/v1/models", seen_paths)
             self.assertIn("Bearer sk-test-secret-9999", seen_auth)
 
@@ -1357,15 +1845,15 @@ class TestServerAPI(unittest.TestCase):
             )
             with urllib.request.urlopen(req, timeout=5) as resp:
                 resp.read()
+            seen_paths = [p for _, p, _, _ in llm.requests]
+            seen_auth = [h.get("authorization") for _, _, h, _ in llm.requests]
+            seen_payloads = [b for m, p, _, b in llm.requests if m == "POST" and p == "/v1/chat/completions"]
             self.assertIn("/v1/chat/completions", seen_paths)
             self.assertEqual(seen_payloads[-1]["model"], "solo-model-v1")
             self.assertEqual(seen_auth[-1], "Bearer sk-test-secret-9999")
             # /v1 OpenAI-compat URL should not send llama-cpp-only top_k / chat_template_kwargs
             self.assertNotIn("top_k", seen_payloads[-1])
             self.assertNotIn("chat_template_kwargs", seen_payloads[-1])
-        finally:
-            llm.shutdown()
-            llm.server_close()
 
     def test_inline_continue_anchor_overlap_and_merge(self):
         # 1. Suffix-prefix word overlap & echoed trailing quote stripping
@@ -1423,99 +1911,87 @@ class TestServerAPI(unittest.TestCase):
         self.assertLess(last_user.index("Keep dialogue taut."), last_user.index('Elena whispers, "Check the crate."'))
 
         # 4. SSE Continue after AI merges inline into the existing AI segment and supports Undo
-        turn_count = {"n": 0}
+        def continue_responder(body, headers, call_idx):
+            if call_idx == 0:
+                reply = 'The innkeeper slides a mug across the oak bar and mutters, "Stay off the docks after midnight."'
+                return [
+                    {"choices": [{"delta": {"content": reply}}]},
+                    {"choices": [{"delta": {}, "finish_reason": "stop"}]},
+                ]
+            return [
+                {"choices": [{"delta": {"content": 'He mutters, "Stay off the docks after midnight." '}}]},
+                {"choices": [{"delta": {"content": "A sudden cold gust of wind slams the heavy wooden shutters open against the stone wall, scattering parchment across the floor."}}]},
+                {"choices": [{"delta": {}, "finish_reason": "stop"}]},
+            ]
 
-        class MockContinueLLM(BaseHTTPRequestHandler):
-            def log_message(self, format, *args):
-                pass
-
-            def do_POST(self):
-                length = int(self.headers.get("Content-Length", "0"))
-                _ = self.rfile.read(length)
-                turn_count["n"] += 1
-                self.send_response(200)
-                self.send_header("Content-Type", "text/event-stream")
-                self.end_headers()
-                if turn_count["n"] == 1:
-                    reply = 'The innkeeper slides a mug across the oak bar and mutters, "Stay off the docks after midnight."'
-                else:
-                    reply = 'He mutters, "Stay off the docks after midnight." A gust slams the shutters open.'
-                chunk = {"choices": [{"delta": {"content": reply}}]}
-                self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode("utf-8"))
-                self.wfile.write(b'data: {"choices": [{"delta": {}, "finish_reason": "stop"}]}\n\n')
-                self.wfile.write(b"data: [DONE]\n\n")
-                self.wfile.flush()
-
-        llm = ThreadingHTTPServer(("127.0.0.1", 0), MockContinueLLM)
-        t = threading.Thread(target=llm.serve_forever, daemon=True)
-        t.start()
         orig_llm_url = server.LLM_URL
-        server.LLM_URL = f"http://127.0.0.1:{llm.server_address[1]}"
-        try:
-            _, created = self._req("POST", "/api/stories", {"scenario_id": "tavern"})
-            story_id = created["story"]["id"]
-            init_count = len(created["story"]["segments"])
+        with MockLLMServer(chat_responder=continue_responder) as llm:
+            server.LLM_URL = llm.url
+            try:
+                _, created = self._req("POST", "/api/stories", {"scenario_id": "tavern"})
+                story_id = created["story"]["id"]
+                init_count = len(created["story"]["segments"])
 
-            # First turn
-            req1 = urllib.request.Request(
-                f"http://127.0.0.1:{self.port}/api/stories/{story_id}/generate",
-                data=json.dumps({"mode": "do", "text": "sit at the bar"}).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
-                method="POST",
-            )
-            with urllib.request.urlopen(req1, timeout=5) as resp:
-                resp.read()
+                # First turn
+                req1 = urllib.request.Request(
+                    f"http://127.0.0.1:{self.port}/api/stories/{story_id}/generate",
+                    data=json.dumps({"mode": "do", "text": "sit at the bar"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req1, timeout=5) as resp:
+                    resp.read()
 
-            _, s_after_1 = self._req("GET", f"/api/stories/{story_id}")
-            self.assertEqual(len(s_after_1["story"]["segments"]), init_count + 2)
-            first_ai_id = s_after_1["story"]["segments"][-1]["id"]
+                _, s_after_1 = self._req("GET", f"/api/stories/{story_id}")
+                self.assertEqual(len(s_after_1["story"]["segments"]), init_count + 2)
+                first_ai_id = s_after_1["story"]["segments"][-1]["id"]
 
-            # Continue adds a separate undoable/erasable AI segment with echoed dialogue stripped
-            req2 = urllib.request.Request(
-                f"http://127.0.0.1:{self.port}/api/stories/{story_id}/generate",
-                data=json.dumps({}).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
-                method="POST",
-            )
-            with urllib.request.urlopen(req2, timeout=5) as resp:
-                resp.read()
+                # Continue adds a separate undoable/erasable AI segment with echoed dialogue stripped
+                req2 = urllib.request.Request(
+                    f"http://127.0.0.1:{self.port}/api/stories/{story_id}/generate",
+                    data=json.dumps({}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req2, timeout=5) as resp:
+                    cont_sse = resp.read().decode("utf-8")
+                self.assertIn("event: token", cont_sse)
+                self.assertIn("event: done", cont_sse)
 
-            _, s_after_2 = self._req("GET", f"/api/stories/{story_id}")
-            self.assertEqual(len(s_after_2["story"]["segments"]), init_count + 3)
-            self.assertEqual(s_after_2["story"]["segments"][-2]["id"], first_ai_id)
-            self.assertEqual(
-                s_after_2["story"]["segments"][-2]["text"],
-                'The innkeeper slides a mug across the oak bar and mutters, "Stay off the docks after midnight."',
-            )
-            self.assertEqual(
-                s_after_2["story"]["segments"][-1]["text"],
-                "A gust slams the shutters open.",
-            )
+                _, s_after_2 = self._req("GET", f"/api/stories/{story_id}")
+                self.assertEqual(len(s_after_2["story"]["segments"]), init_count + 3)
+                self.assertEqual(s_after_2["story"]["segments"][-2]["id"], first_ai_id)
+                self.assertEqual(
+                    s_after_2["story"]["segments"][-2]["text"],
+                    'The innkeeper slides a mug across the oak bar and mutters, "Stay off the docks after midnight."',
+                )
+                self.assertEqual(
+                    s_after_2["story"]["segments"][-1]["text"],
+                    "A sudden cold gust of wind slams the heavy wooden shutters open against the stone wall, scattering parchment across the floor.",
+                )
 
-            # Erase removes ONLY the continuation segment, keeping the earlier AI segment intact
-            st, er_res = self._req("POST", f"/api/stories/{story_id}/erase", {})
-            self.assertEqual(st, 200)
-            self.assertTrue(er_res["erased"])
-            self.assertEqual(len(er_res["story"]["segments"]), init_count + 2)
-            self.assertEqual(er_res["story"]["segments"][-1]["id"], first_ai_id)
-            self.assertEqual(
-                er_res["story"]["segments"][-1]["text"],
-                'The innkeeper slides a mug across the oak bar and mutters, "Stay off the docks after midnight."',
-            )
+                # Erase removes ONLY the continuation segment, keeping the earlier AI segment intact
+                st, er_res = self._req("POST", f"/api/stories/{story_id}/erase", {})
+                self.assertEqual(st, 200)
+                self.assertTrue(er_res["erased"])
+                self.assertEqual(len(er_res["story"]["segments"]), init_count + 2)
+                self.assertEqual(er_res["story"]["segments"][-1]["id"], first_ai_id)
+                self.assertEqual(
+                    er_res["story"]["segments"][-1]["text"],
+                    'The innkeeper slides a mug across the oak bar and mutters, "Stay off the docks after midnight."',
+                )
 
-            # Undo restores the erased continuation segment
-            st, undo_res = self._req("POST", f"/api/stories/{story_id}/undo", {})
-            self.assertEqual(st, 200)
-            self.assertTrue(undo_res["undone"])
-            self.assertEqual(len(undo_res["story"]["segments"]), init_count + 3)
-            self.assertEqual(
-                undo_res["story"]["segments"][-1]["text"],
-                "A gust slams the shutters open.",
-            )
-        finally:
-            server.LLM_URL = orig_llm_url
-            llm.shutdown()
-            llm.server_close()
+                # Undo restores the erased continuation segment
+                st, undo_res = self._req("POST", f"/api/stories/{story_id}/undo", {})
+                self.assertEqual(st, 200)
+                self.assertTrue(undo_res["undone"])
+                self.assertEqual(len(undo_res["story"]["segments"]), init_count + 3)
+                self.assertEqual(
+                    undo_res["story"]["segments"][-1]["text"],
+                    "A sudden cold gust of wind slams the heavy wooden shutters open against the stone wall, scattering parchment across the floor.",
+                )
+            finally:
+                server.LLM_URL = orig_llm_url
 
     def test_aidungeon_script_compat_autocards_innerself(self):
         # Simulate LewdLeah Auto-Cards / Inner-Self idioms:
@@ -1612,102 +2088,85 @@ class TestServerAPI(unittest.TestCase):
         # Verify context script stop: true prevents LLM call cleanly while persisting user segment
         captured_bodies = []
 
-        class CompatLLMHandler(BaseHTTPRequestHandler):
-            def log_message(self, format, *args):
-                pass
+        def compat_responder(body, headers, call_idx):
+            captured_bodies.append(body)
+            last_msg = body["messages"][-1]["content"]
+            reply = (
+                "CARD_JSON: Aldric the blacksmith"
+                if "<CARD_GEN_PROMPT>" in last_msg
+                else "She nods slowly."
+            )
+            return [{"choices": [{"delta": {"content": reply}, "finish_reason": "stop"}]}]
 
-            def do_POST(self):
-                length = int(self.headers.get("Content-Length", "0"))
-                raw = self.rfile.read(length).decode("utf-8")
-                captured_bodies.append(json.loads(raw))
-                self.send_response(200)
-                self.send_header("Content-Type", "text/event-stream")
-                self.end_headers()
-                last_msg = captured_bodies[-1]["messages"][-1]["content"]
-                reply = (
-                    "CARD_JSON: Aldric the blacksmith"
-                    if "<CARD_GEN_PROMPT>" in last_msg
-                    else "She nods slowly."
-                )
-                self.wfile.write(
-                    f"data: {json.dumps({'choices': [{'delta': {'content': reply}, 'finish_reason': 'stop'}]})}\n\n".encode("utf-8")
-                )
-                self.wfile.write(b"data: [DONE]\n\n")
-                self.wfile.flush()
-
-        mock_llm = ThreadingHTTPServer(("127.0.0.1", 0), CompatLLMHandler)
-        mock_thread = threading.Thread(target=mock_llm.serve_forever, daemon=True)
-        mock_thread.start()
         orig_llm_url = server.LLM_URL
-        server.LLM_URL = f"http://127.0.0.1:{mock_llm.server_address[1]}"
-        try:
-            # Turn 1: HALT_CONTEXT -> context returns stop: true -> no LLM request fired
-            req1 = urllib.request.Request(
-                f"http://127.0.0.1:{self.port}/api/stories/{story_id}/generate",
-                data=json.dumps({"mode": "story", "text": "HALT_CONTEXT check"}).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
-                method="POST",
-            )
-            with urllib.request.urlopen(req1, timeout=5) as resp:
-                sse1 = resp.read().decode("utf-8")
-            self.assertIn("Paused by context script", sse1)
-            self.assertEqual(len(captured_bodies), 0)
+        with MockLLMServer(chat_responder=compat_responder) as mock_llm:
+            server.LLM_URL = mock_llm.url
+            try:
+                # Turn 1: HALT_CONTEXT -> context returns stop: true -> no LLM request fired
+                req1 = urllib.request.Request(
+                    f"http://127.0.0.1:{self.port}/api/stories/{story_id}/generate",
+                    data=json.dumps({"mode": "story", "text": "HALT_CONTEXT check"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req1, timeout=5) as resp:
+                    sse1 = resp.read().decode("utf-8")
+                self.assertIn("Paused by context script", sse1)
+                self.assertEqual(len(captured_bodies), 0)
 
-            _, st1 = self._req("GET", f"/api/stories/{story_id}")
-            s1 = st1["story"]
-            self.assertFalse(s1["script_state"]["seenInfo"]["hasMaxChars"])
-            self.assertFalse(s1["script_state"]["seenInfo"]["hasMemLen"])
-            self.assertTrue(s1["script_state"]["seenContextInfo"]["hasMaxChars"])
-            self.assertTrue(s1["script_state"]["seenContextInfo"]["hasMemLen"])
-            self.assertEqual(s1["script_state"]["seenInfo"]["histStartType"], "start")
-            self.assertEqual(s1["story_cards"][0]["entry"], "Updated Nera bio via .value")
-            self.assertEqual(s1["story_cards"][0]["description"], "Config notes v2")
+                _, st1 = self._req("GET", f"/api/stories/{story_id}")
+                s1 = st1["story"]
+                self.assertFalse(s1["script_state"]["seenInfo"]["hasMaxChars"])
+                self.assertFalse(s1["script_state"]["seenInfo"]["hasMemLen"])
+                self.assertTrue(s1["script_state"]["seenContextInfo"]["hasMaxChars"])
+                self.assertTrue(s1["script_state"]["seenContextInfo"]["hasMemLen"])
+                self.assertEqual(s1["script_state"]["seenInfo"]["histStartType"], "start")
+                self.assertEqual(s1["story_cards"][0]["entry"], "Updated Nera bio via .value")
+                self.assertEqual(s1["story_cards"][0]["description"], "Config notes v2")
 
-            # Turn 2: HIJACK_CARD -> wholesale prompt replacement omits RPG system prompt,
-            # output script turns response into Aldric Story Card and suppresses AI segment
-            req2 = urllib.request.Request(
-                f"http://127.0.0.1:{self.port}/api/stories/{story_id}/generate",
-                data=json.dumps({"mode": "story", "text": "HIJACK_CARD trigger"}).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
-                method="POST",
-            )
-            with urllib.request.urlopen(req2, timeout=5) as resp:
-                resp.read()
-            self.assertEqual(len(captured_bodies), 1)
-            self.assertEqual(len(captured_bodies[0]["messages"]), 1)
-            self.assertEqual(
-                captured_bodies[0]["messages"][0]["content"],
-                "<CARD_GEN_PROMPT>Create a card for Aldric</CARD_GEN_PROMPT>",
-            )
+                # Turn 2: HIJACK_CARD -> wholesale prompt replacement omits RPG system prompt,
+                # output script turns response into Aldric Story Card and suppresses AI segment
+                req2 = urllib.request.Request(
+                    f"http://127.0.0.1:{self.port}/api/stories/{story_id}/generate",
+                    data=json.dumps({"mode": "story", "text": "HIJACK_CARD trigger"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req2, timeout=5) as resp:
+                    resp.read()
+                self.assertEqual(len(captured_bodies), 1)
+                self.assertEqual(len(captured_bodies[0]["messages"]), 1)
+                self.assertEqual(
+                    captured_bodies[0]["messages"][0]["content"],
+                    "<CARD_GEN_PROMPT>Create a card for Aldric</CARD_GEN_PROMPT>",
+                )
 
-            _, st2 = self._req("GET", f"/api/stories/{story_id}")
-            s2 = st2["story"]
-            self.assertFalse(s2["script_state"]["seenOutputInfo"]["hasMaxChars"])
-            self.assertFalse(s2["script_state"]["seenOutputInfo"]["hasMemLen"])
-            self.assertEqual(s2["script_state"]["message"], "Auto-Cards created Aldric!")
-            self.assertEqual(len(s2["story_cards"]), 2)
-            self.assertEqual(s2["story_cards"][1]["entry"], "Aldric is a stern blacksmith.")
-            self.assertEqual(s2["story_cards"][1]["description"], "Auto-generated")
-            self.assertEqual(s2["segments"][-1]["text"], "HIJACK_CARD trigger")
+                _, st2 = self._req("GET", f"/api/stories/{story_id}")
+                s2 = st2["story"]
+                self.assertFalse(s2["script_state"]["seenOutputInfo"]["hasMaxChars"])
+                self.assertFalse(s2["script_state"]["seenOutputInfo"]["hasMemLen"])
+                self.assertEqual(s2["script_state"]["message"], "Auto-Cards created Aldric!")
+                self.assertEqual(len(s2["story_cards"]), 2)
+                self.assertEqual(s2["story_cards"][1]["entry"], "Aldric is a stern blacksmith.")
+                self.assertEqual(s2["story_cards"][1]["description"], "Auto-generated")
+                self.assertEqual(s2["segments"][-1]["text"], "HIJACK_CARD trigger")
 
-            # Turn 3: normal turn marks previous turn's state.message dismissed
-            # while keeping script_state['message'] intact for Auto-Cards parity
-            req3 = urllib.request.Request(
-                f"http://127.0.0.1:{self.port}/api/stories/{story_id}/generate",
-                data=json.dumps({"mode": "do", "text": "look around quietly"}).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
-                method="POST",
-            )
-            with urllib.request.urlopen(req3, timeout=5) as resp:
-                resp.read()
-            _, st3 = self._req("GET", f"/api/stories/{story_id}")
-            s3 = st3["story"]
-            self.assertEqual(s3["script_state"]["message"], "Auto-Cards created Aldric!")
-            self.assertEqual(s3["dismissed_script_message"], "Auto-Cards created Aldric!")
-        finally:
-            server.LLM_URL = orig_llm_url
-            mock_llm.shutdown()
-            mock_llm.server_close()
+                # Turn 3: normal turn marks previous turn's state.message dismissed
+                # while keeping script_state['message'] intact for Auto-Cards parity
+                req3 = urllib.request.Request(
+                    f"http://127.0.0.1:{self.port}/api/stories/{story_id}/generate",
+                    data=json.dumps({"mode": "do", "text": "look around quietly"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req3, timeout=5) as resp:
+                    resp.read()
+                _, st3 = self._req("GET", f"/api/stories/{story_id}")
+                s3 = st3["story"]
+                self.assertEqual(s3["script_state"]["message"], "Auto-Cards created Aldric!")
+                self.assertEqual(s3["dismissed_script_message"], "Auto-Cards created Aldric!")
+            finally:
+                server.LLM_URL = orig_llm_url
 
     def test_multiple_choice_community_scripts_option(self):
         orig_fetch = harness._fetch_community_source
@@ -1784,128 +2243,102 @@ class TestServerAPI(unittest.TestCase):
             harness._fetch_community_source = orig_fetch
 
     def test_llama_max_context_clamping(self):
-        class MockLlamaHandler(BaseHTTPRequestHandler):
-            def log_message(self, format, *args):
-                pass
-
-            def do_GET(self):
-                if self.path == "/health":
-                    payload = json.dumps({"status": "ok"}).encode("utf-8")
-                elif self.path == "/v1/models":
-                    payload = json.dumps({"data": [{"id": "gemma-4-26b-a4b-qat"}]}).encode("utf-8")
-                elif self.path == "/props":
-                    payload = json.dumps({"default_generation_settings": {"n_ctx": 32768}}).encode("utf-8")
-                else:
-                    self.send_response(404)
-                    self.end_headers()
-                    return
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(payload)))
-                self.end_headers()
-                self.wfile.write(payload)
-
-        mock_llm = ThreadingHTTPServer(("127.0.0.1", 0), MockLlamaHandler)
-        mock_port = mock_llm.server_address[1]
-        t = threading.Thread(target=mock_llm.serve_forever, daemon=True)
-        t.start()
-
         orig_llm_url = server.LLM_URL
-        mock_url = f"http://127.0.0.1:{mock_port}"
-        server.LLM_URL = mock_url
-        server._discovered_max_ctx_cache.pop(mock_url, None)
-        try:
-            st, status_res = self._req("GET", "/api/llm/status")
-            self.assertEqual(st, 200)
-            self.assertEqual(status_res["state"], "ready")
-            self.assertEqual(status_res["max_context"], 32768)
-
-            # Create a story and set context_length higher than llama.cpp's 32768
-            st, sc_res = self._req("GET", "/api/scenarios")
-            sc_id = sc_res["scenarios"][0]["id"]
-            st, created = self._req("POST", "/api/stories", {"scenario_id": sc_id})
-            story_id = created["story"]["id"]
-
-            st, patched = self._req(
-                "PATCH",
-                f"/api/stories/{story_id}",
-                {"settings": {"context_length": 65536}},
-            )
-            self.assertEqual(st, 200)
-            self.assertEqual(patched["story"]["settings"]["context_length"], 65536)
-
-            # Context inspection clamps effective context_limit to llama.cpp's 32768
-            st, ctx_res = self._req("GET", f"/api/stories/{story_id}/context")
-            self.assertEqual(st, 200)
-            self.assertEqual(ctx_res["context_limit"], 32768)
-            self.assertEqual(ctx_res["max_context"], 32768)
-        finally:
+        with MockLLMServer(
+            models=[{"id": "gemma-4-26b-a4b-qat"}],
+            props={"default_generation_settings": {"n_ctx": 32768}},
+            slots=None,
+        ) as mock_llm:
+            mock_url = mock_llm.url
+            server.LLM_URL = mock_url
             server._discovered_max_ctx_cache.pop(mock_url, None)
-            server.LLM_URL = orig_llm_url
-            mock_llm.shutdown()
-            mock_llm.server_close()
+            try:
+                st, status_res = self._req("GET", "/api/llm/status")
+                self.assertEqual(st, 200)
+                self.assertEqual(status_res["state"], "ready")
+                self.assertEqual(status_res["max_context"], 32768)
+
+                # Create a story and set context_length higher than llama.cpp's 32768
+                st, sc_res = self._req("GET", "/api/scenarios")
+                sc_id = sc_res["scenarios"][0]["id"]
+                st, created = self._req("POST", "/api/stories", {"scenario_id": sc_id})
+                story_id = created["story"]["id"]
+
+                st, patched = self._req(
+                    "PATCH",
+                    f"/api/stories/{story_id}",
+                    {"settings": {"context_length": 65536}},
+                )
+                self.assertEqual(st, 200)
+                self.assertEqual(patched["story"]["settings"]["context_length"], 65536)
+
+                # Context inspection clamps effective context_limit to llama.cpp's 32768
+                st, ctx_res = self._req("GET", f"/api/stories/{story_id}/context")
+                self.assertEqual(st, 200)
+                self.assertEqual(ctx_res["context_limit"], 32768)
+                self.assertEqual(ctx_res["max_context"], 32768)
+            finally:
+                server._discovered_max_ctx_cache.pop(mock_url, None)
+                server.LLM_URL = orig_llm_url
 
     def test_cloud_model_max_context_from_v1_models(self):
-        class MockCloudHandler(BaseHTTPRequestHandler):
-            def log_message(self, format, *args):
-                pass
-
-            def do_GET(self):
-                if self.path == "/v1/models":
-                    payload = json.dumps({
-                        "data": [
-                            {"id": "openrouter/model-a", "context_length": 131072},
-                            {"id": "openrouter/model-b", "top_provider": {"context_length": 49152}},
-                        ]
-                    }).encode("utf-8")
-                    self.send_response(200)
-                    self.send_header("Content-Type", "application/json")
-                    self.send_header("Content-Length", str(len(payload)))
-                    self.end_headers()
-                    self.wfile.write(payload)
-                    return
-                self.send_response(404)
-                self.end_headers()
-
-        mock_cloud = ThreadingHTTPServer(("127.0.0.1", 0), MockCloudHandler)
-        mock_port = mock_cloud.server_address[1]
-        t = threading.Thread(target=mock_cloud.serve_forever, daemon=True)
-        t.start()
-
         orig_llm_url = server.LLM_URL
-        mock_url = f"http://127.0.0.1:{mock_port}"
-        server.LLM_URL = mock_url
-        server._discovered_max_ctx_cache.pop(mock_url, None)
-        server._discovered_model_max_ctx.pop(mock_url, None)
-        try:
-            st, status_res = self._req("GET", "/api/llm/status")
-            self.assertEqual(st, 200)
-            self.assertEqual(status_res["state"], "ready")
-            self.assertEqual(status_res["model"], "openrouter/model-a")
-            self.assertEqual(status_res["max_context"], 131072)
-            self.assertEqual(status_res["max_context_source"], "model")
-
-            # Story set higher than model-a's 131072 gets clamped to 131072
-            st, sc_res = self._req("GET", "/api/scenarios")
-            sc_id = sc_res["scenarios"][0]["id"]
-            st, created = self._req("POST", "/api/stories", {"scenario_id": sc_id})
-            story_id = created["story"]["id"]
-            st, _ = self._req(
-                "PATCH",
-                f"/api/stories/{story_id}",
-                {"settings": {"context_length": 200000}},
-            )
-            self.assertEqual(st, 200)
-            st, ctx_res = self._req("GET", f"/api/stories/{story_id}/context")
-            self.assertEqual(st, 200)
-            self.assertEqual(ctx_res["context_limit"], 131072)
-            self.assertEqual(ctx_res["max_context"], 131072)
-        finally:
+        with MockLLMServer(
+            models=[
+                {"id": "openrouter/model-a", "context_length": 131072},
+                {"id": "openrouter/model-b", "top_provider": {"context_length": 49152}},
+            ],
+            props=None,
+            slots=None,
+        ) as mock_cloud:
+            mock_url = mock_cloud.url
+            server.LLM_URL = mock_url
             server._discovered_max_ctx_cache.pop(mock_url, None)
             server._discovered_model_max_ctx.pop(mock_url, None)
-            server.LLM_URL = orig_llm_url
-            mock_cloud.shutdown()
-            mock_cloud.server_close()
+            try:
+                st, status_res = self._req("GET", "/api/llm/status")
+                self.assertEqual(st, 200)
+                self.assertEqual(status_res["state"], "ready")
+                self.assertEqual(status_res["model"], "openrouter/model-a")
+                self.assertEqual(status_res["max_context"], 131072)
+                self.assertEqual(status_res["max_context_source"], "model")
+
+                # Story set higher than model-a's 131072 gets clamped to 131072
+                st, sc_res = self._req("GET", "/api/scenarios")
+                sc_id = sc_res["scenarios"][0]["id"]
+                st, created = self._req("POST", "/api/stories", {"scenario_id": sc_id})
+                story_id = created["story"]["id"]
+                st, _ = self._req(
+                    "PATCH",
+                    f"/api/stories/{story_id}",
+                    {"settings": {"context_length": 200000}},
+                )
+                self.assertEqual(st, 200)
+                st, ctx_res = self._req("GET", f"/api/stories/{story_id}/context")
+                self.assertEqual(st, 200)
+                self.assertEqual(ctx_res["context_limit"], 131072)
+                self.assertEqual(ctx_res["max_context"], 131072)
+
+                # Explicit openai_compat + openrouter/model-b picks top_provider.context_length (49152)
+                server.LLM_URL = orig_llm_url
+                st_cfg, cfg_res = self._req(
+                    "POST",
+                    "/api/llm/config",
+                    {
+                        "llm_url": f"{mock_url}/v1",
+                        "model": "openrouter/model-b",
+                        "provider_type": "openai_compat",
+                    },
+                )
+                self.assertEqual(st_cfg, 200)
+                self.assertEqual(cfg_res["status"]["max_context"], 49152)
+                st, ctx_b = self._req("GET", f"/api/stories/{story_id}/context")
+                self.assertEqual(st, 200)
+                self.assertEqual(ctx_b["context_limit"], 49152)
+            finally:
+                server._discovered_max_ctx_cache.pop(mock_url, None)
+                server._discovered_model_max_ctx.pop(mock_url, None)
+                server.LLM_URL = orig_llm_url
 
     def test_thinking_mode_detection(self):
         self.assertEqual(server._infer_thinking_mode_from_model("gemma-4-26b-a4b-qat"), "toggle")
@@ -1920,98 +2353,67 @@ class TestServerAPI(unittest.TestCase):
     def test_llama_supported_effort_levels_and_coercion(self):
         captured_payloads = []
 
-        class MockQwen4Handler(BaseHTTPRequestHandler):
-            def do_GET(self):
-                if self.path == "/health":
-                    self._send(200, {"status": "ok"})
-                elif self.path == "/v1/models":
-                    self._send(200, {"data": [{"id": "qwen4-35b-a3b"}]})
-                elif self.path == "/props":
-                    self._send(200, {
-                        "default_generation_settings": {"n_ctx": 32768},
-                        "chat_template_caps": {
-                            "supports_reasoning_effort": True,
-                            "reasoning_effort_levels": ["low", "high", "xhigh"],
-                            "reasoning_effort_rejected": ["minimal", "medium", "max"],
-                        },
-                    })
-                else:
-                    self._send(404, {"error": "not found"})
+        def qwen4_responder(body, headers, call_idx):
+            captured_payloads.append(body)
+            return [
+                {"choices": [{"delta": {"reasoning_content": "Thinking concisely."}}]},
+                {"choices": [{"delta": {"content": "You step inside."}}]},
+                {"choices": [{"delta": {}, "finish_reason": "stop"}]},
+            ]
 
-            def do_POST(self):
-                length = int(self.headers.get("Content-Length", "0"))
-                body = json.loads(self.rfile.read(length).decode("utf-8"))
-                captured_payloads.append(body)
-                self.send_response(200)
-                self.send_header("Content-Type", "text/event-stream")
-                self.end_headers()
-                chunks = [
-                    {"choices": [{"delta": {"reasoning_content": "Thinking concisely."}}]},
-                    {"choices": [{"delta": {"content": "You step inside."}}]},
-                    {"choices": [{"delta": {}, "finish_reason": "stop"}]},
-                ]
-                for chunk in chunks:
-                    self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode("utf-8"))
-                    self.wfile.flush()
-                self.wfile.write(b"data: [DONE]\n\n")
-                self.wfile.flush()
-
-            def _send(self, code, payload):
-                raw = json.dumps(payload).encode("utf-8")
-                self.send_response(code)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(raw)))
-                self.end_headers()
-                self.wfile.write(raw)
-
-            def log_message(self, fmt, *args):
-                pass
-
-        mock_llm = ThreadingHTTPServer(("127.0.0.1", 0), MockQwen4Handler)
-        mock_port = mock_llm.server_address[1]
-        mock_url = f"http://127.0.0.1:{mock_port}"
-        threading.Thread(target=mock_llm.serve_forever, daemon=True).start()
         orig_llm_url = server.LLM_URL
-        server.LLM_URL = mock_url
-        try:
-            st, status = self._req("GET", "/api/llm/status")
-            self.assertEqual(st, 200)
-            self.assertEqual(status["thinking_mode"], "effort")
-            self.assertEqual(status["thinking_levels"], ["off", "low", "high", "xhigh"])
-            self.assertNotIn("medium", status["thinking_levels"])
-            self.assertEqual(server._resolve_supported_effort("medium", mock_url), "low")
-            self.assertEqual(server._resolve_supported_effort("max", mock_url), "xhigh")
+        with MockLLMServer(
+            models=[{"id": "qwen4-35b-a3b"}],
+            props={
+                "default_generation_settings": {"n_ctx": 32768},
+                "chat_template_caps": {
+                    "supports_reasoning_effort": True,
+                    "reasoning_effort_levels": ["low", "high", "xhigh"],
+                    "reasoning_effort_rejected": ["minimal", "medium", "max"],
+                },
+            },
+            slots=None,
+            chat_responder=qwen4_responder,
+        ) as mock_llm:
+            mock_url = mock_llm.url
+            server.LLM_URL = mock_url
+            try:
+                st, status = self._req("GET", "/api/llm/status")
+                self.assertEqual(st, 200)
+                self.assertEqual(status["thinking_mode"], "effort")
+                self.assertEqual(status["thinking_levels"], ["off", "low", "high", "xhigh"])
+                self.assertNotIn("medium", status["thinking_levels"])
+                self.assertEqual(server._resolve_supported_effort("medium", mock_url), "low")
+                self.assertEqual(server._resolve_supported_effort("max", mock_url), "xhigh")
 
-            _, created = self._req("POST", "/api/stories", {"scenario_id": "tavern"})
-            story_id = created["story"]["id"]
-            self._req(
-                "PATCH",
-                f"/api/stories/{story_id}",
-                {"settings": {"reasoning_effort": "medium", "enable_thinking": True}},
-            )
-            req = urllib.request.Request(
-                f"http://127.0.0.1:{self.port}/api/stories/{story_id}/generate",
-                data=json.dumps({"mode": "do", "text": "enter the tavern"}).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
-                method="POST",
-            )
-            with urllib.request.urlopen(req, timeout=5) as resp:
-                resp.read()
+                _, created = self._req("POST", "/api/stories", {"scenario_id": "tavern"})
+                story_id = created["story"]["id"]
+                self._req(
+                    "PATCH",
+                    f"/api/stories/{story_id}",
+                    {"settings": {"reasoning_effort": "medium", "enable_thinking": True}},
+                )
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{self.port}/api/stories/{story_id}/generate",
+                    data=json.dumps({"mode": "do", "text": "enter the tavern"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    resp.read()
 
-            self.assertEqual(len(captured_payloads), 1)
-            self.assertEqual(captured_payloads[0]["reasoning_effort"], "low")
-            self.assertTrue(captured_payloads[0]["cache_prompt"])
-            self.assertEqual(captured_payloads[0]["reasoning_budget_tokens"], -1)
-            self.assertNotIn("max_tokens", captured_payloads[0])
-        finally:
-            server._detected_llama_urls.discard(mock_url)
-            server._discovered_models_cache.pop(mock_url, None)
-            server._discovered_max_ctx_cache.pop(mock_url, None)
-            server._discovered_thinking_mode_cache.pop(mock_url, None)
-            server._discovered_thinking_levels_cache.pop(mock_url, None)
-            server.LLM_URL = orig_llm_url
-            mock_llm.shutdown()
-            mock_llm.server_close()
+                self.assertEqual(len(captured_payloads), 1)
+                self.assertEqual(captured_payloads[0]["reasoning_effort"], "low")
+                self.assertTrue(captured_payloads[0]["cache_prompt"])
+                self.assertEqual(captured_payloads[0]["reasoning_budget_tokens"], -1)
+                self.assertNotIn("max_tokens", captured_payloads[0])
+            finally:
+                server._detected_llama_urls.discard(mock_url)
+                server._discovered_models_cache.pop(mock_url, None)
+                server._discovered_max_ctx_cache.pop(mock_url, None)
+                server._discovered_thinking_mode_cache.pop(mock_url, None)
+                server._discovered_thinking_levels_cache.pop(mock_url, None)
+                server.LLM_URL = orig_llm_url
 
     def test_cloud_api_thinking_payloads_and_levels(self):
         msgs = [{"role": "user", "content": "Hello"}]
@@ -2122,17 +2524,13 @@ class TestServerAPI(unittest.TestCase):
 
         captured_payloads = []
 
-        class MockThinkingLLMHandler(BaseHTTPRequestHandler):
-            def do_POST(self):
-                length = int(self.headers.get("Content-Length", "0"))
-                body = json.loads(self.rfile.read(length).decode("utf-8"))
-                captured_payloads.append(body)
-                self.send_response(200)
-                self.send_header("Content-Type", "text/event-stream")
-                self.end_headers()
-                # Heavy reasoning must NOT eat into the 3-token content limit;
-                # 4th+ content chunks must be stopped by max_content_tokens=3.
-                chunks = [
+        def thinking_responder(body, headers, call_idx):
+            captured_payloads.append(body)
+            # Heavy reasoning must NOT eat into the 3-token content limit;
+            # 4th+ content chunks must be stopped by max_content_tokens=3.
+            # Include a >16-char chunk on later turns to exercise len//4 token counting.
+            if call_idx == 0:
+                return [
                     *[{"choices": [{"delta": {"reasoning_content": f"Step {i}. "}}]} for i in range(20)],
                     {"choices": [{"delta": {"content": "The door "}}]},
                     {"choices": [{"delta": {"content": "creaks open."}}]},
@@ -2140,97 +2538,90 @@ class TestServerAPI(unittest.TestCase):
                     {"choices": [{"delta": {"content": " should not appear."}}]},
                     {"choices": [{"delta": {}, "finish_reason": "stop"}]},
                 ]
-                for chunk in chunks:
-                    try:
-                        self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode("utf-8"))
-                        self.wfile.flush()
-                    except (BrokenPipeError, ConnectionResetError):
-                        return
-                try:
-                    self.wfile.write(b"data: [DONE]\n\n")
-                    self.wfile.flush()
-                except (BrokenPipeError, ConnectionResetError):
-                    pass
+            return [
+                *[{"choices": [{"delta": {"reasoning_content": f"Step {i}. "}}]} for i in range(5)],
+                {"choices": [{"delta": {"content": "A cold draft sweeps across the stone floor."}}]},
+                {"choices": [{"delta": {}, "finish_reason": "stop"}]},
+            ]
 
-            def log_message(self, fmt, *args):
-                pass
-
-        mock_llm = ThreadingHTTPServer(("127.0.0.1", 0), MockThinkingLLMHandler)
-        mock_port = mock_llm.server_address[1]
-        threading.Thread(target=mock_llm.serve_forever, daemon=True).start()
         orig_llm_url = server.LLM_URL
-        server.LLM_URL = f"http://127.0.0.1:{mock_port}"
-        try:
-            req = urllib.request.Request(
-                f"http://127.0.0.1:{self.port}/api/stories/{story_id}/generate",
-                data=json.dumps({"mode": "do", "text": "open the door"}).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
-                method="POST",
-            )
-            with urllib.request.urlopen(req, timeout=5) as resp:
-                raw_sse = resp.read().decode("utf-8")
+        with MockLLMServer(chat_responder=thinking_responder) as mock_llm:
+            server.LLM_URL = mock_llm.url
+            try:
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{self.port}/api/stories/{story_id}/generate",
+                    data=json.dumps({"mode": "do", "text": "open the door"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    raw_sse = resp.read().decode("utf-8")
 
-            self.assertEqual(len(captured_payloads), 1)
-            self.assertTrue(captured_payloads[0]["cache_prompt"])
-            self.assertTrue(captured_payloads[0]["chat_template_kwargs"]["enable_thinking"])
-            self.assertEqual(captured_payloads[0]["reasoning_effort"], "medium")
-            self.assertEqual(captured_payloads[0]["reasoning_budget_tokens"], -1)
-            self.assertNotIn("max_tokens", captured_payloads[0])
+                self.assertEqual(len(captured_payloads), 1)
+                self.assertTrue(captured_payloads[0]["cache_prompt"])
+                self.assertTrue(captured_payloads[0]["chat_template_kwargs"]["enable_thinking"])
+                self.assertEqual(captured_payloads[0]["reasoning_effort"], "medium")
+                self.assertEqual(captured_payloads[0]["reasoning_budget_tokens"], -1)
+                self.assertNotIn("max_tokens", captured_payloads[0])
 
-            self.assertIn("event: reasoning", raw_sse)
-            self.assertIn("The door creaks open.", raw_sse)
-            self.assertNotIn("should not appear.", raw_sse)
+                self.assertIn("event: reasoning", raw_sse)
+                self.assertIn("The door creaks open.", raw_sse)
+                self.assertNotIn("should not appear.", raw_sse)
 
-            # StorySettings thinking_max_tokens normalization & native reasoning_budget_tokens
-            self.assertIsNone(harness.StorySettings().thinking_max_tokens)
-            for inf_val in (None, "", "inf", "∞", "unlimited", 0, -5):
-                self.assertIsNone(harness.StorySettings.from_dict({"thinking_max_tokens": inf_val}).thinking_max_tokens)
-            self.assertEqual(harness.StorySettings.from_dict({"thinking_max_tokens": 10}).thinking_max_tokens, 64)
-            self.assertEqual(harness.StorySettings.from_dict({"thinking_max_tokens": 512}).thinking_max_tokens, 512)
+                # StorySettings thinking_max_tokens normalization & native reasoning_budget_tokens
+                self.assertIsNone(harness.StorySettings().thinking_max_tokens)
+                for inf_val in (None, "", "inf", "∞", "unlimited", 0, -5):
+                    self.assertIsNone(harness.StorySettings.from_dict({"thinking_max_tokens": inf_val}).thinking_max_tokens)
+                self.assertEqual(harness.StorySettings.from_dict({"thinking_max_tokens": 10}).thinking_max_tokens, 64)
+                self.assertEqual(harness.StorySettings.from_dict({"thinking_max_tokens": 512}).thinking_max_tokens, 512)
 
-            self._req(
-                "PATCH",
-                f"/api/stories/{story_id}",
-                {"settings": {"thinking_max_tokens": 256, "max_tokens": 12, "reasoning_effort": "medium", "enable_thinking": True}},
-            )
-            captured_payloads.clear()
-            req2 = urllib.request.Request(
-                f"http://127.0.0.1:{self.port}/api/stories/{story_id}/generate",
-                data=json.dumps({"mode": "do", "text": "peer inside"}).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
-                method="POST",
-            )
-            with urllib.request.urlopen(req2, timeout=5) as resp2:
-                resp2.read()
-            self.assertEqual(len(captured_payloads), 1)
-            self.assertEqual(captured_payloads[0]["reasoning_budget_tokens"], 256)
-            self.assertNotIn("max_tokens", captured_payloads[0])
+                self._req(
+                    "PATCH",
+                    f"/api/stories/{story_id}",
+                    {"settings": {"thinking_max_tokens": 256, "max_tokens": 12, "reasoning_effort": "medium", "enable_thinking": True}},
+                )
+                captured_payloads.clear()
+                req2 = urllib.request.Request(
+                    f"http://127.0.0.1:{self.port}/api/stories/{story_id}/generate",
+                    data=json.dumps({"mode": "do", "text": "peer inside"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req2, timeout=5) as resp2:
+                    resp2.read()
+                self.assertEqual(len(captured_payloads), 1)
+                self.assertEqual(captured_payloads[0]["reasoning_budget_tokens"], 256)
+                self.assertNotIn("max_tokens", captured_payloads[0])
 
-            self._req(
-                "PATCH",
-                f"/api/stories/{story_id}",
-                {"settings": {"thinking_max_tokens": None}},
-            )
-            captured_payloads.clear()
-            req3 = urllib.request.Request(
-                f"http://127.0.0.1:{self.port}/api/stories/{story_id}/generate",
-                data=json.dumps({"mode": "do", "text": "step forward"}).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
-                method="POST",
-            )
-            with urllib.request.urlopen(req3, timeout=5) as resp3:
-                resp3.read()
-            self.assertEqual(len(captured_payloads), 1)
-            self.assertEqual(captured_payloads[0]["reasoning_budget_tokens"], -1)
-            self.assertNotIn("max_tokens", captured_payloads[0])
-        finally:
-            server.LLM_URL = orig_llm_url
-            mock_llm.shutdown()
-            mock_llm.server_close()
+                self._req(
+                    "PATCH",
+                    f"/api/stories/{story_id}",
+                    {"settings": {"thinking_max_tokens": None}},
+                )
+                captured_payloads.clear()
+                req3 = urllib.request.Request(
+                    f"http://127.0.0.1:{self.port}/api/stories/{story_id}/generate",
+                    data=json.dumps({"mode": "do", "text": "step forward"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req3, timeout=5) as resp3:
+                    resp3.read()
+                self.assertEqual(len(captured_payloads), 1)
+                self.assertEqual(captured_payloads[0]["reasoning_budget_tokens"], -1)
+                self.assertNotIn("max_tokens", captured_payloads[0])
+
+                # Multi-char (>16 chars) chunk exercises len//4 token counting + persisted segment
+                _, after_t = self._req("GET", f"/api/stories/{story_id}")
+                self.assertEqual(after_t["story"]["segments"][-1]["kind"], "ai")
+                self.assertEqual(
+                    after_t["story"]["segments"][-1]["text"],
+                    "A cold draft sweeps across the stone floor.",
+                )
+            finally:
+                server.LLM_URL = orig_llm_url
 
     def test_generation_continues_after_client_disconnect_and_resumes(self):
-        import time
-
         _, created = self._req("POST", "/api/stories", {"scenario_id": "tavern"})
         story_id = created["story"]["id"]
         self._req(
@@ -2240,135 +2631,115 @@ class TestServerAPI(unittest.TestCase):
         )
 
         stop_test_mode = False
+        resume_gate = threading.Event()
+        stop_gate = threading.Event()
 
-        class MockSlowLLMHandler(BaseHTTPRequestHandler):
-            def do_POST(self):
-                length = int(self.headers.get("Content-Length", "0"))
-                self.rfile.read(length)
-                self.send_response(200)
-                self.send_header("Content-Type", "text/event-stream")
-                self.end_headers()
-                if not stop_test_mode:
-                    chunks = [
-                        {"choices": [{"delta": {"reasoning_content": "Weighing options."}}]},
-                        {"choices": [{"delta": {"content": "Torchlight flickers "}}]},
-                        {"choices": [{"delta": {"content": "across the wet stone. "}}]},
-                        {"choices": [{"delta": {"content": "Footsteps echo nearby."}}]},
-                        {"choices": [{"delta": {}, "finish_reason": "stop"}]},
-                    ]
-                else:
-                    chunks = [
-                        {"choices": [{"delta": {"content": "First partial sentence. "}}]},
-                        *[
-                            {"choices": [{"delta": {"content": f"Extra chunk {i}. "}}]}
-                            for i in range(15)
-                        ],
-                        {"choices": [{"delta": {}, "finish_reason": "stop"}]},
-                    ]
-                for chunk in chunks:
-                    try:
-                        self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode("utf-8"))
-                        self.wfile.flush()
-                    except (BrokenPipeError, ConnectionResetError, OSError):
-                        return
-                    time.sleep(0.12)
-                try:
-                    self.wfile.write(b"data: [DONE]\n\n")
-                    self.wfile.flush()
-                except (BrokenPipeError, ConnectionResetError, OSError):
-                    pass
+        def responder(body, headers, call_idx):
+            if not stop_test_mode:
+                return [
+                    {"choices": [{"delta": {"reasoning_content": "Weighing options."}}]},
+                    {"choices": [{"delta": {"content": "Torchlight flickers "}}]},
+                    lambda: resume_gate.wait(timeout=5),
+                    {"choices": [{"delta": {"content": "across the wet stone. "}}]},
+                    {"choices": [{"delta": {"content": "Footsteps echo nearby."}}]},
+                    {"choices": [{"delta": {}, "finish_reason": "stop"}]},
+                ]
+            return [
+                {"choices": [{"delta": {"content": "First partial sentence. "}}]},
+                lambda: stop_gate.wait(timeout=5),
+                *[
+                    {"choices": [{"delta": {"content": f"Extra chunk {i}. "}}]}
+                    for i in range(15)
+                ],
+                {"choices": [{"delta": {}, "finish_reason": "stop"}]},
+            ]
 
-            def log_message(self, fmt, *args):
-                pass
-
-        mock_llm = ThreadingHTTPServer(("127.0.0.1", 0), MockSlowLLMHandler)
-        mock_port = mock_llm.server_address[1]
-        threading.Thread(target=mock_llm.serve_forever, daemon=True).start()
         orig_llm_url = server.LLM_URL
-        server.LLM_URL = f"http://127.0.0.1:{mock_port}"
-        try:
-            # 1. Client 1 starts generation, reads initial SSE lines, and disconnects abruptly
-            conn1 = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
-            conn1.request(
-                "POST",
-                f"/api/stories/{story_id}/generate",
-                body=json.dumps({"mode": "do", "text": "peer down the hall"}).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
-            )
-            resp1 = conn1.getresponse()
-            self.assertEqual(resp1.status, 200)
-            # Read just the initial user_segment event, then drop socket mid-generation
-            first_bytes = b""
-            while b"\n\n" not in first_bytes:
-                chunk = resp1.read1(256)
-                if not chunk:
-                    break
-                first_bytes += chunk
-            conn1.close()
+        with MockLLMServer(chat_responder=responder) as mock_llm:
+            server.LLM_URL = mock_llm.url
+            try:
+                # 1. Client 1 starts generation, reads initial SSE lines, and disconnects abruptly
+                conn1 = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+                conn1.request(
+                    "POST",
+                    f"/api/stories/{story_id}/generate",
+                    body=json.dumps({"mode": "do", "text": "peer down the hall"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                )
+                resp1 = conn1.getresponse()
+                self.assertEqual(resp1.status, 200)
+                first_bytes = b""
+                while b"\n\n" not in first_bytes:
+                    chunk = resp1.read1(256)
+                    if not chunk:
+                        break
+                    first_bytes += chunk
+                conn1.close()
 
-            # Verify story reports generating=True and duplicate POST is rejected with 409
-            st_get, story_state = self._req("GET", f"/api/stories/{story_id}")
-            self.assertEqual(st_get, 200)
-            self.assertTrue(story_state["generating"])
-            with self.assertRaises(urllib.error.HTTPError) as cm_409:
-                self._req("POST", f"/api/stories/{story_id}/generate", {"mode": "do", "text": "dup"})
-            self.assertEqual(cm_409.exception.code, 409)
-            cm_409.exception.close()
+                # Verify story reports generating=True and duplicate POST is rejected with 409
+                st_get, story_state = self._req("GET", f"/api/stories/{story_id}")
+                self.assertEqual(st_get, 200)
+                self.assertTrue(story_state["generating"])
+                with self.assertRaises(urllib.error.HTTPError) as cm_409:
+                    self._req("POST", f"/api/stories/{story_id}/generate", {"mode": "do", "text": "dup"})
+                self.assertEqual(cm_409.exception.code, 409)
+                cm_409.exception.close()
 
-            # 2. Client 2 reattaches via GET /generate/stream and receives full output + done
-            req2 = urllib.request.Request(
-                f"http://127.0.0.1:{self.port}/api/stories/{story_id}/generate/stream",
-                method="GET",
-            )
-            with urllib.request.urlopen(req2, timeout=5) as resp2:
-                reattached_sse = resp2.read().decode("utf-8")
+                # 2. Release gate and reattach via GET /generate/stream to receive full output + done
+                resume_gate.set()
+                req2 = urllib.request.Request(
+                    f"http://127.0.0.1:{self.port}/api/stories/{story_id}/generate/stream",
+                    method="GET",
+                )
+                with urllib.request.urlopen(req2, timeout=5) as resp2:
+                    reattached_sse = resp2.read().decode("utf-8")
 
-            self.assertIn("event: reasoning", reattached_sse)
-            self.assertIn("Torchlight flickers ", reattached_sse)
-            self.assertIn("Footsteps echo nearby.", reattached_sse)
-            self.assertIn("event: done", reattached_sse)
+                self.assertIn("event: reasoning", reattached_sse)
+                self.assertIn("Torchlight flickers ", reattached_sse)
+                self.assertIn("Footsteps echo nearby.", reattached_sse)
+                self.assertIn("event: done", reattached_sse)
 
-            _, finished_state = self._req("GET", f"/api/stories/{story_id}")
-            self.assertFalse(finished_state["generating"])
-            last_seg = finished_state["story"]["segments"][-1]
-            self.assertEqual(last_seg["kind"], "ai")
-            self.assertIn("Torchlight flickers across the wet stone. Footsteps echo nearby.", last_seg["text"])
+                _, finished_state = self._req("GET", f"/api/stories/{story_id}")
+                self.assertFalse(finished_state["generating"])
+                last_seg = finished_state["story"]["segments"][-1]
+                self.assertEqual(last_seg["kind"], "ai")
+                self.assertIn("Torchlight flickers across the wet stone. Footsteps echo nearby.", last_seg["text"])
 
-            # 3. Explicit /stop terminates active generation early and persists partial text
-            stop_test_mode = True
-            conn3 = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
-            conn3.request(
-                "POST",
-                f"/api/stories/{story_id}/generate",
-                body=json.dumps({"mode": "do", "text": "listen closely"}).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
-            )
-            resp3 = conn3.getresponse()
-            self.assertEqual(resp3.status, 200)
-            buf3 = b""
-            while b"First partial sentence." not in buf3:
-                part = resp3.read1(256)
-                if not part:
-                    break
-                buf3 += part
-            st_stop, stop_res = self._req("POST", f"/api/stories/{story_id}/stop", {})
-            self.assertEqual(st_stop, 200)
-            self.assertTrue(stop_res["stopped"])
-            rest3 = resp3.read().decode("utf-8", errors="replace")
-            conn3.close()
-            combined3 = buf3.decode("utf-8", errors="replace") + rest3
-            self.assertIn("event: done", combined3)
-            self.assertNotIn("Extra chunk 14.", combined3)
+                # 3. Explicit /stop terminates active generation early and persists partial text
+                stop_test_mode = True
+                conn3 = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+                conn3.request(
+                    "POST",
+                    f"/api/stories/{story_id}/generate",
+                    body=json.dumps({"mode": "do", "text": "listen closely"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                )
+                resp3 = conn3.getresponse()
+                self.assertEqual(resp3.status, 200)
+                buf3 = b""
+                while b"First partial sentence." not in buf3:
+                    part = resp3.read1(256)
+                    if not part:
+                        break
+                    buf3 += part
+                st_stop, stop_res = self._req("POST", f"/api/stories/{story_id}/stop", {})
+                self.assertEqual(st_stop, 200)
+                self.assertTrue(stop_res["stopped"])
+                stop_gate.set()
+                rest3 = resp3.read().decode("utf-8", errors="replace")
+                conn3.close()
+                combined3 = buf3.decode("utf-8", errors="replace") + rest3
+                self.assertIn("event: done", combined3)
+                self.assertNotIn("Extra chunk", combined3)
 
-            _, after_stop = self._req("GET", f"/api/stories/{story_id}")
-            self.assertFalse(after_stop["generating"])
-            self.assertIn("First partial sentence.", after_stop["story"]["segments"][-1]["text"])
-        finally:
-            server._generation_jobs.pop(story_id, None)
-            server.LLM_URL = orig_llm_url
-            mock_llm.shutdown()
-            mock_llm.server_close()
+                _, after_stop = self._req("GET", f"/api/stories/{story_id}")
+                self.assertFalse(after_stop["generating"])
+                self.assertIn("First partial sentence.", after_stop["story"]["segments"][-1]["text"])
+            finally:
+                server._generation_jobs.pop(story_id, None)
+                server.LLM_URL = orig_llm_url
 
+    @unittest.skipUnless(_HAS_NODE_PERMISSION, "Requires Node.js with --permission support")
     def test_script_sandbox_blocks_host_escape(self):
         probes = [
             "this.constructor.constructor('return typeof process')()",
@@ -2380,8 +2751,8 @@ class TestServerAPI(unittest.TestCase):
         for code in probes:
             st, res = self._req("POST", "/api/scripts/test", {"hook": "input", "code": code, "text": "seed"})
             self.assertEqual(st, 200)
-            self.assertNotEqual(res.get("text"), "object")
-            self.assertIn(res.get("text"), ("undefined", "blocked", "seed"))
+            self.assertTrue(res.get("ok"))
+            self.assertIn(res.get("text"), ("undefined", "blocked"))
 
     def test_csrf_and_content_type_protection(self):
         # Cross-origin Origin header -> 403
@@ -2519,8 +2890,8 @@ class TestServerAPI(unittest.TestCase):
 
         primary = ThreadingHTTPServer(("127.0.0.1", 0), CaptureModelsHandler)
         secondary = ThreadingHTTPServer(("127.0.0.1", 0), SecondaryModelsHandler)
-        threading.Thread(target=primary.serve_forever, daemon=True).start()
-        threading.Thread(target=secondary.serve_forever, daemon=True).start()
+        threading.Thread(target=primary.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
+        threading.Thread(target=secondary.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
         try:
             primary_url = f"http://127.0.0.1:{primary.server_address[1]}"
             secondary_url = f"http://127.0.0.1:{secondary.server_address[1]}"
@@ -2613,9 +2984,10 @@ class TestServerAPI(unittest.TestCase):
         server.SERVE_SCRIPT = tmp_script
         server.LLM_URL = "http://127.0.0.1:1"  # unreachable port so check_llm_status sees offline & alive proc
         try:
-            t = threading.Thread(target=run_start, daemon=True)
-            t.start()
-            t.join(timeout=3.0)
+            with mock.patch("server._safe_urlopen", side_effect=ConnectionRefusedError("refused")):
+                t = threading.Thread(target=run_start, daemon=True)
+                t.start()
+                t.join(timeout=3.0)
             self.assertFalse(t.is_alive(), "start_llm_server() deadlocked!")
             self.assertEqual(err_box, [])
             self.assertIn("res", result_box)
@@ -2662,283 +3034,84 @@ class TestServerAPI(unittest.TestCase):
         finally:
             conn.close()
 
-    def test_core_engine_high_fixes(self):
-        # 1. resolve_context_limit handles max_context_limit < 1024 without falling back to 2_000_000
-        self.assertEqual(harness.resolve_context_limit(16384, 512), 512)
-        self.assertEqual(harness.resolve_context_limit(256, 512), 256)
-
-        # 2. Character Creator quickstart=True substitutes ${character.name} and ${character.gender} in world_description
-        cc_sc = harness.create_scenario(
-            name="Quickstart Hero",
-            scenario_type="character_creator",
-            opening="Welcome ${character.name} (${character.gender}) to the Realm.",
-            story_cards=[
-                {"id": "c1", "title": "Knight", "card_type": "Class", "keys": "knight", "entry": "Armored warrior.", "use_for_character_creation": True},
-            ],
-        )
-        cc_story = harness.create_story_from_scenario(cc_sc.id, quickstart=True)
-        self.assertNotIn("${character.name}", cc_story.world_description)
-        self.assertNotIn("${character.gender}", cc_story.world_description)
-        self.assertTrue(cc_story.character_name)
-
-        # 3. Multiple Choice child node merges story_cards & reconciles community script dedup + 10-script cap
-        orig_fetch = harness._fetch_community_source
-
-        def fake_fetch(raw_base, filename, timeout=20):
-            if "Inner-Self" in raw_base:
-                return "const MainSettings = { InnerSelf: { IS_AC_ENABLED_BY_DEFAULT: false } };" if filename == "library.js" else "text;"
-            return "text;"
-
-        harness._fetch_community_source = fake_fetch
-        try:
-            extra_scripts = [
-                harness.create_script(name=f"Extra {i}", input_code="text;") for i in range(11)
-            ]
-            mc_sc = harness.create_scenario(
-                name="MC Merge",
-                scenario_type="multiple_choice",
-                story_cards=[
-                    {"id": "parent_card", "title": "Parent", "keys": "parent", "entry": "Inherited parent lore."},
-                ],
-                choices=[
-                    {
-                        "id": "branch1",
-                        "label": "Branch One",
-                        "opening": "Opening branch.",
-                        "story_cards": [
-                            {"id": "child_card", "title": "Child", "keys": "child", "entry": "Child lore."},
-                        ],
-                        "attached_scripts": [
-                            {"script_id": "community-inner-self", "enabled": True},
-                            *[{"script_id": s.id, "enabled": True} for s in extra_scripts],
-                        ],
-                    }
-                ],
+    def test_build_context_plan_required_truncation_overflow_and_authors_note_override(self):
+        # 1. Partial truncation + warnings for authors_note, plot_essentials, ai_instructions
+        for field, warn_msg, kwargs in [
+            (
+                "authors_note",
+                "Author's Note truncated to fit Required context limit.",
+                {"authors_note": "Tone guidance. " * 260},
+            ),
+            (
+                "plot_essentials",
+                "Plot Essentials truncated to fit Required context limit.",
+                {"authors_note": "Short note.", "plot_essentials": "World fact. " * 260},
+            ),
+            (
+                "ai_instructions",
+                "AI Instructions truncated to fit Required context limit.",
+                {
+                    "authors_note": "Short note.",
+                    "plot_essentials": "Short plot.",
+                    "ai_instructions": "GM rule. " * 260,
+                },
+            ),
+        ]:
+            st = harness.Story(
+                id=f"trunc_{field}",
+                title="Trunc Test",
+                settings=harness.StorySettings(context_length=1024, max_tokens=150),
+                **kwargs,
             )
-            mc_story = harness.create_story_from_scenario(
-                mc_sc.id, choice_id="branch1", enable_auto_cards=True
-            )
-            card_ids = [c.id for c in mc_story.story_cards]
-            self.assertIn("parent_card", card_ids)
-            self.assertIn("child_card", card_ids)
-            self.assertLessEqual(len(mc_story.attached_scripts), 10)
-            # Reconciled post-choice to coordinated Inner Self + Auto-Cards (unless capped at 10 before append; ensure no duplicate inner-self + auto-cards)
-            comm_ids = [s["script_id"] for s in mc_story.attached_scripts if s["script_id"].startswith("community-")]
-            self.assertLessEqual(len(comm_ids), 1)
-        finally:
-            harness._fetch_community_source = orig_fetch
+            plan = harness.build_context_plan(st, apply_context_scripts=False)
+            sec = {s["key"]: s["text"] for s in plan["sections"]}
+            raw_val = getattr(st, field)
+            self.assertGreater(len(sec[field]), 0)
+            self.assertLess(len(sec[field]), len(raw_val))
+            self.assertIn(warn_msg, plan["warnings"])
 
-        # 4. Undo / Erase / Erase-to-here clamp memory indices and prune stale memories
-        mem_story = harness.Story(
-            id="mem_sync_story",
-            title="Memory Sync",
-            segments=[
-                harness.Segment(id="op", kind="opening", text="Start."),
-                harness.Segment(id="u1", kind="do", text="You walk."),
-                harness.Segment(id="a1", kind="ai", text="Wind blows."),
-            ],
-            memories=[
-                harness.MemoryItem(id="m_early", text="Started.", start_idx=0, end_idx=1),
-                harness.MemoryItem(id="m_late", text="Walked and felt wind.", start_idx=1, end_idx=3),
-            ],
-            last_summarized_count=3,
-            last_memory_bank_count=3,
-        )
-        # Calling erase_to_here as a no-op on opening with subsequent segments still erases >1; test erase_last_segment first
-        self.assertTrue(harness.erase_last_segment(mem_story))
-        self.assertEqual(len(mem_story.segments), 2)
-        self.assertEqual(mem_story.last_summarized_count, 2)
-        self.assertEqual(mem_story.last_memory_bank_count, 2)
-        self.assertEqual([m.id for m in mem_story.memories], ["m_early"])
-
-        # erase_to_here on opening keeps opening and prunes/clamps; no-op preserves redo_stack
-        self.assertEqual(harness.erase_to_here(mem_story, "op"), 1)
-        self.assertEqual(len(mem_story.segments), 1)
-        self.assertEqual(mem_story.last_summarized_count, 1)
-        mem_story.redo_stack = [[{"id": "op", "kind": "opening", "text": "Start."}, {"id": "u1", "kind": "do", "text": "You walk."}]]
-        self.assertEqual(harness.erase_to_here(mem_story, "op"), 0)
-        self.assertEqual(len(mem_story.redo_stack), 1)
-
-        # 5. Context script preserves multi-turn roles and doesn't duplicate Plot Essentials
-        ctx_story = harness.Story(
-            id="ctx_roles_story",
-            title="Context Roles",
-            plot_essentials="Hero is tired.",
-            builtin_script={
-                "enabled": True,
-                "library": "",
-                "input": "",
-                "context": "const modifier = (text) => ({ text: text + '\\n[Tag: Stealth]', stop: false }); modifier(text);",
-                "output": "",
-            },
-            segments=[
-                harness.Segment(id="op", kind="opening", text="Rain falls."),
-                harness.Segment(id="a1", kind="ai", text="A guard yawns."),
-                harness.Segment(id="u2", kind="do", text="You duck behind a cart."),
-            ],
-        )
-        ctx_plan = harness.build_context_plan(ctx_story, apply_context_scripts=True)
-        msgs = ctx_plan["messages"]
-        self.assertGreaterEqual(len(msgs), 4)
-        self.assertEqual(msgs[0]["role"], "system")
-        self.assertEqual(msgs[1]["role"], "user")
-        self.assertEqual(msgs[2]["role"], "assistant")
-        self.assertEqual(msgs[3]["role"], "user")
-        # Plot Essentials appears in system prompt only, not duplicated in user turn
-        self.assertIn("Hero is tired.", msgs[0]["content"])
-        self.assertNotIn("Hero is tired.", msgs[1]["content"])
-        self.assertIn("[Tag: Stealth]", msgs[-1]["content"])
-
-        # 6. load_* gracefully handles corrupt JSON / invalid IDs, and from_dict handles explicit null fields
-        harness.ensure_scripts_dir()
-        harness.ensure_scenarios_dir()
-        harness.ensure_stories_dir()
-        (harness.SCRIPTS_DIR / "bad_script.json").write_text("{corrupt", encoding="utf-8")
-        (harness.SCENARIOS_DIR / "bad_scen.json").write_text("{corrupt", encoding="utf-8")
-        (harness.STORIES_DIR / "bad_story.json").write_text("{corrupt", encoding="utf-8")
-        self.assertIsNone(harness.load_script("bad_script"))
-        self.assertIsNone(harness.load_scenario("bad_scen"))
-        self.assertIsNone(harness.load_story("bad_story"))
-        self.assertIsNone(harness.load_story("../escape"))
-        self.assertFalse(harness.delete_story("../escape"))
-
-        null_story = harness.Story.from_dict({
-            "id": "null_fields",
-            "title": None,
-            "tags": None,
-            "story_cards": None,
-            "memories": None,
-            "segments": [{"id": "s1", "kind": None, "text": None, "variants": None, "variant_idx": None, "created_at": None}],
-            "last_summarized_count": None,
-            "last_memory_bank_count": None,
-            "settings": {"temperature": None, "max_tokens": None, "follow_latest_text": None},
-            "created_at": None,
-            "updated_at": None,
-        })
-        self.assertEqual(null_story.title, "Untitled Adventure")
-        self.assertEqual(null_story.segments[0].variant_idx, 0)
-        self.assertTrue(null_story.settings.follow_latest_text)
-
-        # 7. find_triggered_story_cards dropped_cards uses consistent scan window when cards_budget > 500
-        scan_story = harness.Story(
-            id="scan_cards",
-            title="Scan Consistency",
-            settings=harness.StorySettings(context_length=4096, max_tokens=200),
+        # 2. Severe overflow: reserved_req > prompt_budget -> dynamic_budget == 0, all optional required dropped
+        overflow_story = harness.Story(
+            id="overflow_ctx",
+            title="Overflow",
+            ai_instructions="Custom GM rules.",
+            plot_essentials="Essential plot.",
+            authors_note="Important note.",
+            story_summary="Long summary.",
+            settings=harness.StorySettings(context_length=1024, max_tokens=500, memory_bank_enabled=True),
+            script_state={"memory": {"frontMemory": "Pinned front memory. " * 120}},
+            segments=[harness.Segment(id="s_last", kind="do", text="You open the iron gate.")],
             story_cards=[
-                harness.StoryCard(id="recent_kw", title="Small", keys="recent", entry="Small active note."),
-                harness.StoryCard(id="old_kw", title="Huge Old Relic", keys="relic", entry=("Ancient gold artifact lore. " * 250)),
+                harness.StoryCard(id="c1", title="Gate", keys="gate", entry="An ancient iron gate.")
             ],
-            segments=[
-                harness.Segment(id="seg0", kind="story", text="You spotted the relic long ago."),
-                *[harness.Segment(id=f"seg{i}", kind="story", text=f"Quiet room {i}.") for i in range(1, 6)],
-                harness.Segment(id="seg_last", kind="story", text="A recent clue shines."),
-            ],
+            memories=[harness.MemoryItem(id="m1", text="The iron gate leads to the vault.")],
         )
-        # cards_budget ~ (4096 - 200 - 64 - 90) * 0.25 ~= 935 (> 500 => scan_segments=9, covering seg0)
-        # Unbounded & budgeted both scan 9 segments (2 triggered, 1 fits => exactly 1 dropped warning)
-        scan_plan = harness.build_context_plan(scan_story)
-        self.assertIn("1 triggered Story Card(s) omitted due to context budget.", scan_plan["warnings"])
-        card_sec = next(s for s in scan_plan["sections"] if s["key"] == "story_cards")
-        self.assertIn("1/2 triggered", card_sec["label"])
+        overflow_plan = harness.build_context_plan(overflow_story, apply_context_scripts=False)
+        osec = {s["key"]: s["text"] for s in overflow_plan["sections"]}
+        self.assertEqual(osec["authors_note"], "")
+        self.assertEqual(osec["plot_essentials"], "")
+        self.assertEqual(osec["ai_instructions"], "")
+        self.assertEqual(osec["story_summary"], "")
+        self.assertEqual(osec["story_cards"], "")
+        self.assertEqual(osec["memory_bank"], "")
+        self.assertIn("Pinned front memory.", osec["front_memory"])
+        self.assertIn("You open the iron gate.", osec["history"])
+        self.assertEqual(overflow_plan["triggered_cards"], [])
+        self.assertEqual(overflow_plan["used_memories"], [])
+        self.assertIn("Author's Note truncated to fit Required context limit.", overflow_plan["warnings"])
+        self.assertIn("Plot Essentials truncated to fit Required context limit.", overflow_plan["warnings"])
+        self.assertIn("AI Instructions truncated to fit Required context limit.", overflow_plan["warnings"])
 
-
-        import stat
-
-        # 8. Batch 1 low-effort fixes verification
-        # (a) remove_repeated_leading_sentences preserves \n\n paragraph breaks
-        cleaned, stripped = harness.remove_repeated_leading_sentences(
-            "He steps inside. Cold rain hits the stone.\n\nA shadow moves near the altar.",
-            ["He steps inside."],
+        # 3. script_state["memory"]["authorsNote"] overrides story.authors_note
+        override_story = harness.Story(
+            id="an_override",
+            title="AN Override",
+            authors_note="Original note.",
+            script_state={"memory": {"authorsNote": "Scripted note override."}},
         )
-        self.assertEqual(stripped, ["He steps inside."])
-        self.assertEqual(cleaned, "Cold rain hits the stone.\n\nA shadow moves near the altar.")
-
-        # (b) erase_to_here no-op preserves redo_stack and undo_stack
-        op_story = harness.Story(
-            id="erase_noop",
-            title="Erase Noop",
-            segments=[harness.Segment(id="open1", kind="opening", text="The gate opens.")],
-            undo_stack=[[{"id": "u0", "kind": "opening", "text": "Earlier", "variants": [], "variant_idx": 0, "created_at": 1.0}]],
-            redo_stack=[[{"id": "r0", "kind": "story", "text": "Future", "variants": [], "variant_idx": 0, "created_at": 2.0}]],
-        )
-        self.assertEqual(harness.erase_to_here(op_story, "open1"), 0)
-        self.assertEqual(harness.erase_to_here(op_story, "missing"), 0)
-        self.assertEqual(len(op_story.undo_stack), 1)
-        self.assertEqual(len(op_story.redo_stack), 1)
-
-        # (c) import_story_cards_aidungeon allows empty keys when pinned or CC, export includes id
-        card_story = harness.Story(id="card_imp", title="Cards")
-        imp_res = harness.import_story_cards_aidungeon(
-            card_story,
-            [
-                {"title": "World Rule", "keys": "", "value": "Magic costs blood.", "isPinned": True},
-                {"title": "Knight Class", "keys": "", "value": "Starts with iron sword.", "useForCharacterCreation": True},
-                {"title": "Broken", "keys": "", "value": "Should be skipped."},
-            ],
-        )
-        self.assertEqual(imp_res["imported"], 2)
-        self.assertEqual(imp_res["skipped"], 1)
-        exported = harness.export_story_cards_aidungeon(card_story)
-        self.assertEqual(len(exported), 2)
-        self.assertTrue(all("id" in c and c["id"] for c in exported))
-
-        # (d) save_default_settings preserves unknown top-level keys and uses 0600 permissions
-        harness._write_settings_doc({"custom_flag": "keep-me", "endpoint": {"llm_url": "http://127.0.0.1:8080"}})
-        harness.save_default_settings(harness.StorySettings(temperature=0.77))
-        raw_doc = harness._read_settings_doc()
-        self.assertEqual(raw_doc.get("custom_flag"), "keep-me")
-        self.assertEqual(raw_doc.get("temperature"), 0.77)
-        self.assertEqual(stat.S_IMODE(harness._settings_file().stat().st_mode), 0o600)
-
-        # (e) save_endpoint_config caps saved presets at 20
-        for i in range(22):
-            harness.save_endpoint_config({
-                "llm_url": "http://127.0.0.1:8080",
-                "save_preset_name": f"Preset {i}",
-            })
-        loaded_ep = harness.load_endpoint_config()
-        self.assertEqual(len(loaded_ep["presets"]), 20)
-        self.assertEqual(loaded_ep["presets"][-1]["name"], "Preset 21")
-
-        # (f) ensure_scenarios_dir seeds starters even if SCENARIOS_DIR already exists, without re-seeding deleted ones
-        for p in list(harness.SCENARIOS_DIR.glob("*")):
-            p.unlink()
-        # Directory already exists (e.g. created by an import), no .seeded marker yet
-        harness.save_scenario(harness.Scenario(id="imported_first", name="Imported", opening="Hello"))
-        harness.ensure_scenarios_dir()
-        self.assertTrue((harness.SCENARIOS_DIR / ".seeded").exists())
-        self.assertIsNotNone(harness.load_scenario("tavern"))
-        (harness.SCENARIOS_DIR / "tavern.json").unlink()
-        harness.ensure_scenarios_dir()
-        self.assertIsNone(harness.load_scenario("tavern"))
-
-        # (g) build_context_plan whitespace-only segment, budget-exhausted instructions, sections, mem.uses
-        ws_story = harness.Story(
-            id="ws_ctx",
-            title="Whitespace & Sections",
-            ai_instructions="Custom GM rules.",
-            segments=[harness.Segment(id="ws1", kind="story", text="   \n\t  ")],
-            script_state={"memory": {"frontMemory": "Stay dramatic."}},
-        )
-        ws_plan = harness.build_context_plan(
-            ws_story,
-            guide_text="Reveal the traitor.",
-            retry_instructions="Make it shorter.",
-        )
-        self.assertNotIn("Custom GM rules.", ws_plan["messages"][-1]["content"])
-        sec_keys = {s["key"] for s in ws_plan["sections"]}
-        self.assertTrue({"front_memory", "guide_text", "retry_instructions"}.issubset(sec_keys))
-
-        tiny_story = harness.Story(
-            id="tiny_ctx",
-            title="Budget Exhausted",
-            ai_instructions="Custom GM rules.",
-            authors_note="Important note " * 40,
-            settings=harness.StorySettings(context_length=1024, max_tokens=900),
-            script_state={"memory": {"frontMemory": "Front " * 30}},
-        )
-        tiny_plan = harness.build_context_plan(tiny_story)
-        self.assertNotIn(harness.DEFAULT_AI_INSTRUCTIONS, tiny_plan["messages"][0]["content"])
+        override_plan = harness.build_context_plan(override_story, apply_context_scripts=False)
+        ov_sec = {s["key"]: s["text"] for s in override_plan["sections"]}
+        self.assertEqual(ov_sec["authors_note"], "Scripted note override.")
 
         mem_story = harness.Story(
             id="mem_stop",
@@ -2953,6 +3126,10 @@ class TestServerAPI(unittest.TestCase):
         stop_plan = harness.build_context_plan(mem_story, apply_context_scripts=True, bump_memory_uses=True)
         self.assertTrue(stop_plan["script_stop"])
         self.assertEqual(mem_story.memories[0].uses, 0)
+        mem_story.builtin_script["context"] = "stop = false; text;"
+        go_plan = harness.build_context_plan(mem_story, apply_context_scripts=True, bump_memory_uses=True)
+        self.assertFalse(go_plan["script_stop"])
+        self.assertEqual(mem_story.memories[0].uses, 1)
 
         # (h) _serve_static blocks sibling prefix traversal and omits charset=utf-8 on binary MIME types
         fake_root = Path(self.tmp.name)
@@ -2990,24 +3167,662 @@ class TestServerAPI(unittest.TestCase):
         finally:
             server.STATIC_DIR = orig_static_dir
 
+    def test_llm_env_and_url_isolated_in_test_server_api(self):
+        self.assertEqual(server.LLM_URL, self._TEST_LLM_SENTINEL)
+        self.assertEqual(server._BOOT_LLM_URL, self._TEST_LLM_SENTINEL)
+        self.assertEqual(os.environ.get("LLM_URL"), self._TEST_LLM_SENTINEL)
+        self.assertIsNone(os.environ.get("LLM_API_KEY"))
+        self.assertIsNone(os.environ.get("LLM_MODEL"))
+        ep = server._active_endpoint()
+        self.assertEqual(ep["llm_url"], self._TEST_LLM_SENTINEL)
+        self.assertEqual(ep["api_key"], "")
+        self.assertEqual(ep["model"], "")
 
-class ScenarioTagsTest(unittest.TestCase):
+        st, created = self._req("POST", "/api/stories", {"title": "Isolation Test", "opening": "A quiet room."})
+        self.assertEqual(st, 201)
+        story_id = created["story"]["id"]
+        st, ctx = self._req("GET", f"/api/stories/{story_id}/context")
+        self.assertEqual(st, 200)
+        self.assertFalse(ctx["exact_tokens"])
+        self.assertNotIn("max_context", ctx)
+
+    def _post_generate_sse(self, story_id: str, text: str) -> str:
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}/api/stories/{story_id}/generate",
+            data=json.dumps({"mode": "do", "text": text}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            return resp.read().decode("utf-8")
+
+    def _assert_generation_clean(self, story_id: str, expected_last_kind: str) -> dict:
+        self.assertFalse(server._is_story_generating(story_id))
+        job = server._generation_jobs.get(story_id)
+        self.assertIsNotNone(job)
+        self.assertTrue(job.done)
+        st, state = self._req("GET", f"/api/stories/{story_id}")
+        self.assertEqual(st, 200)
+        self.assertFalse(state["generating"])
+        self.assertEqual(state["story"]["segments"][-1]["kind"], expected_last_kind)
+        return state
+
+    def test_stream_llm_turn_failure_paths(self):
+        _, created = self._req("POST", "/api/stories", {"scenario_id": "tavern"})
+        story_id = created["story"]["id"]
+        release_timeout = threading.Event()
+        mode = {"kind": "status_429"}
+
+        class MockFailureLLMHandler(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                if length:
+                    self.rfile.read(length)
+                kind = mode["kind"]
+                if kind == "status_429":
+                    body = b'{"error": "rate limit exceeded"}'
+                    self.send_response(429)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                elif kind == "status_500":
+                    body = b"internal server error"
+                    self.send_response(500)
+                    self.send_header("Content-Type", "text/plain")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                elif kind == "timeout":
+                    release_timeout.wait(timeout=3)
+                elif kind == "mid_stream_drop":
+                    import struct
+                    import time
+
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.end_headers()
+                    chunk = {"choices": [{"delta": {"content": "Partial text "}}]}
+                    self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode("utf-8"))
+                    self.wfile.flush()
+                    time.sleep(0.05)
+                    self.connection.setsockopt(
+                        socket.SOL_SOCKET,
+                        socket.SO_LINGER,
+                        struct.pack("ii", 1, 0),
+                    )
+                    self.connection.close()
+
+        mock_llm = ThreadingHTTPServer(("127.0.0.1", 0), MockFailureLLMHandler)
+        mock_port = mock_llm.server_address[1]
+        threading.Thread(target=mock_llm.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
+        orig_llm_url = server.LLM_URL
+        try:
+            server.LLM_URL = f"http://127.0.0.1:{mock_port}"
+
+            for kind, expected_msg in (
+                ("status_429", "LLM returned HTTP 429"),
+                ("status_500", "LLM returned HTTP 500"),
+                ("mid_stream_drop", "Could not reach LLM endpoint"),
+            ):
+                mode["kind"] = kind
+                sse = self._post_generate_sse(story_id, f"try {kind}")
+                self.assertIn("event: error", sse)
+                self.assertNotIn("event: done", sse)
+                self.assertIn(expected_msg, sse)
+                self._assert_generation_clean(story_id, "do")
+
+            mode["kind"] = "timeout"
+            orig_http_conn = server.http.client.HTTPConnection
+
+            class _ShortTimeoutHTTPConnection(orig_http_conn):
+                def __init__(self, host, port=None, timeout=socket._GLOBAL_DEFAULT_TIMEOUT, **kwargs):
+                    if port == mock_port:
+                        timeout = 0.15
+                    super().__init__(host, port=port, timeout=timeout, **kwargs)
+
+            with mock.patch.object(server.http.client, "HTTPConnection", _ShortTimeoutHTTPConnection):
+                sse_timeout = self._post_generate_sse(story_id, "try timeout")
+            release_timeout.set()
+            self.assertIn("event: error", sse_timeout)
+            self.assertNotIn("event: done", sse_timeout)
+            self.assertIn("Could not reach LLM endpoint", sse_timeout)
+            self._assert_generation_clean(story_id, "do")
+
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as closed_sock:
+                closed_sock.bind(("127.0.0.1", 0))
+                closed_port = closed_sock.getsockname()[1]
+            server.LLM_URL = f"http://127.0.0.1:{closed_port}"
+            sse_refused = self._post_generate_sse(story_id, "try refused")
+            self.assertIn("event: error", sse_refused)
+            self.assertNotIn("event: done", sse_refused)
+            self.assertIn("Could not reach LLM endpoint", sse_refused)
+            self._assert_generation_clean(story_id, "do")
+        finally:
+            release_timeout.set()
+            server.LLM_URL = orig_llm_url
+            mock_llm.shutdown()
+            mock_llm.server_close()
+
+    def test_stream_llm_turn_malformed_and_eof_without_done(self):
+        _, created = self._req("POST", "/api/stories", {"scenario_id": "tavern"})
+        story_id = created["story"]["id"]
+        mode = {"kind": "malformed"}
+
+        class MockMalformedLLMHandler(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                if length:
+                    self.rfile.read(length)
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                if mode["kind"] == "malformed":
+                    lines = [
+                        b"data: {not-valid-json\n\n",
+                        b'data: {"choices": []}\n\n',
+                        b'data: {"choices": [{"delta": {"content": null}}]}\n\n',
+                        b'data: {"choices": [{"delta": null}]}\n\n',
+                        b'data: {"choices": [{"delta": {"content": "Recovered output."}}]}\n\n',
+                        b"data: [DONE]\n\n",
+                    ]
+                else:
+                    lines = [
+                        b'data: {"choices": [{"delta": {"content": "EOF without done."}}]}\n\n',
+                    ]
+                for line in lines:
+                    self.wfile.write(line)
+                self.wfile.flush()
+
+        mock_llm = ThreadingHTTPServer(("127.0.0.1", 0), MockMalformedLLMHandler)
+        mock_port = mock_llm.server_address[1]
+        threading.Thread(target=mock_llm.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
+        orig_llm_url = server.LLM_URL
+        server.LLM_URL = f"http://127.0.0.1:{mock_port}"
+        try:
+            for kind, expected_text in (
+                ("malformed", "Recovered output."),
+                ("eof_no_done", "EOF without done."),
+            ):
+                mode["kind"] = kind
+                sse = self._post_generate_sse(story_id, f"send {kind}")
+                self.assertIn("event: done", sse)
+                self.assertNotIn("event: error", sse)
+                state = self._assert_generation_clean(story_id, "ai")
+                self.assertEqual(state["story"]["segments"][-1]["text"], expected_text)
+        finally:
+            server.LLM_URL = orig_llm_url
+
+    def test_provider_sse_quirks_slots_and_strict_routing(self):
+        orig_llm_url = server.LLM_URL
+        with MockLLMServer(
+            models=[{"id": "openrouter-quirks-model"}],
+            props=None,
+            slots=[{"n_ctx": 16384}],
+            split_crlf=True,
+            chat_responder=lambda body, headers, idx: [
+                ": OPENROUTER PROCESSING\r\n\r\n",
+                {"choices": [{"delta": {"content": "Lantern light "}}]},
+                {"choices": [{"delta": {"content": "warms the hall."}}]},
+                {"choices": [], "usage": {"prompt_tokens": 10, "completion_tokens": 5}},
+                {"choices": [{"delta": {}, "finish_reason": "stop"}]},
+            ],
+        ) as llm:
+            server.LLM_URL = llm.url
+            try:
+                # 1. /slots fallback when /props returns 404
+                st, status = self._req("GET", "/api/llm/status")
+                self.assertEqual(st, 200)
+                self.assertEqual(status["max_context"], 16384)
+
+                # 2. Strict routing returns 404 on unknown paths
+                with self.assertRaises(urllib.error.HTTPError) as cm_404:
+                    urllib.request.urlopen(f"{llm.url}/unknown-endpoint", timeout=5)
+                self.assertEqual(cm_404.exception.code, 404)
+                cm_404.exception.close()
+
+                # 3. Split CRLF SSE + keepalive comments + usage-only trailing chunk
+                _, created = self._req("POST", "/api/stories", {"scenario_id": "tavern"})
+                story_id = created["story"]["id"]
+                sse = self._post_generate_sse(story_id, "step inside")
+                self.assertIn("event: done", sse)
+                self.assertNotIn("event: error", sse)
+                state = self._assert_generation_clean(story_id, "ai")
+                self.assertEqual(state["story"]["segments"][-1]["text"], "Lantern light warms the hall.")
+            finally:
+                server.LLM_URL = orig_llm_url
+
+    def test_cloud_thinking_end_to_end_via_config_and_generate(self):
+        captured_payloads = []
+
+        def cloud_responder(body, headers, call_idx):
+            captured_payloads.append(body)
+            return [
+                {"choices": [{"delta": {"reasoning": "Cloud reasoning."}}]},
+                {"choices": [{"delta": {"content": "One "}}]},
+                {"choices": [{"delta": {"content": "two "}}]},
+                {"choices": [{"delta": {"content": "three."}}]},
+                {"choices": [{"delta": {"content": " four"}}]},
+                {"choices": [{"delta": {"content": " five."}}]},
+                {"choices": [{"delta": {}, "finish_reason": "stop"}]},
+            ]
+
+        with MockLLMServer(
+            models=[{"id": "gpt-4o-mini"}],
+            props=None,
+            slots=None,
+            chat_responder=cloud_responder,
+        ) as mock_cloud:
+            st, _ = self._req(
+                "POST",
+                "/api/llm/config",
+                {
+                    "llm_url": f"{mock_cloud.url}/v1",
+                    "api_key": "sk-cloud-test",
+                    "model": "gpt-4o-mini",
+                    "provider_type": "openai_compat",
+                },
+            )
+            self.assertEqual(st, 200)
+
+            _, created = self._req("POST", "/api/stories", {"scenario_id": "tavern"})
+            story_id = created["story"]["id"]
+
+            # 1. Bounded thinking_max_tokens=256 + max_tokens=3 -> upstream_max_tokens=259 & client cutoff at 3
+            self._req(
+                "PATCH",
+                f"/api/stories/{story_id}",
+                {"settings": {"thinking_max_tokens": 256, "max_tokens": 3, "reasoning_effort": "medium", "enable_thinking": True}},
+            )
+            sse1 = self._post_generate_sse(story_id, "test bounded cloud thinking")
+            self.assertIn("event: reasoning", sse1)
+            self.assertIn("event: done", sse1)
+            self.assertEqual(captured_payloads[0]["max_tokens"], 259)
+            self.assertEqual(captured_payloads[0]["reasoning_effort"], "medium")
+            state1 = self._assert_generation_clean(story_id, "ai")
+            self.assertEqual(state1["story"]["segments"][-1]["text"], "One two three.")
+
+            # 2. Unlimited thinking_max_tokens=None -> max_tokens omitted upstream
+            self._req("PATCH", f"/api/stories/{story_id}", {"settings": {"thinking_max_tokens": None}})
+            captured_payloads.clear()
+            sse2 = self._post_generate_sse(story_id, "test unlimited cloud thinking")
+            self.assertIn("event: done", sse2)
+            self.assertNotIn("max_tokens", captured_payloads[0])
+
+    def test_reasoning_separation_length_trim_raw_output_and_unclosed_think(self):
+        mode = {"case": "reasoning_only"}
+
+        def responder(body, headers, call_idx):
+            c = mode["case"]
+            if c == "reasoning_only":
+                return [
+                    {"choices": [{"delta": {"reasoning": "Silent contemplation."}}]},
+                    {"choices": [{"delta": {"content": None}}]},
+                    {"choices": [{"delta": {}, "finish_reason": "stop"}]},
+                ]
+            if c == "length_trim":
+                return [
+                    {"choices": [{"delta": {"reasoning": "Drafting."}}]},
+                    {"choices": [{"delta": {"content": "The gate shuts. Shadows creep along the"}}]},
+                    {"choices": [{"delta": {}, "finish_reason": "length"}]},
+                ]
+            # raw_output: repeats previous sentence AND ends mid-sentence with finish_reason=length
+            return [
+                {"choices": [{"delta": {"content": "The gate shuts. Unfinished trailing clause"}}]},
+                {"choices": [{"delta": {}, "finish_reason": "length"}]},
+            ]
+
+        orig_llm_url = server.LLM_URL
+        with MockLLMServer(chat_responder=responder) as llm:
+            server.LLM_URL = llm.url
+            try:
+                _, created = self._req("POST", "/api/stories", {"scenario_id": "tavern"})
+                story_id = created["story"]["id"]
+                init_len = len(created["story"]["segments"])
+
+                # 1. delta.reasoning + reasoning-only/null content -> no ai segment appended
+                sse1 = self._post_generate_sse(story_id, "wait silently")
+                self.assertIn("event: reasoning", sse1)
+                self.assertIn("Silent contemplation.", sse1)
+                self.assertIn("event: done", sse1)
+                _, st1 = self._req("GET", f"/api/stories/{story_id}")
+                self.assertEqual(len(st1["story"]["segments"]), init_len + 1)
+                self.assertEqual(st1["story"]["segments"][-1]["kind"], "do")
+
+                # 2. finish_reason="length" triggers trim_incomplete_sentence
+                mode["case"] = "length_trim"
+                sse2 = self._post_generate_sse(story_id, "watch the gate")
+                self.assertIn("event: done", sse2)
+                st2 = self._assert_generation_clean(story_id, "ai")
+                self.assertEqual(st2["story"]["segments"][-1]["text"], "The gate shuts.")
+
+                # 3. raw_model_output=True bypasses trim_incomplete_sentence and sentence dedup
+                self._req("PATCH", f"/api/stories/{story_id}", {"settings": {"raw_model_output": True}})
+                mode["case"] = "raw_output"
+                sse3 = self._post_generate_sse(story_id, "listen again")
+                self.assertIn("event: done", sse3)
+                st3 = self._assert_generation_clean(story_id, "ai")
+                self.assertEqual(
+                    st3["story"]["segments"][-1]["text"],
+                    "The gate shuts. Unfinished trailing clause",
+                )
+            finally:
+                server.LLM_URL = orig_llm_url
+
+        # 4. Unclosed <think> tag is stripped by _parse_llm_tags_response
+        self.assertEqual(
+            server._parse_llm_tags_response('["Fantasy"]\n<think>unclosed reasoning'),
+            ["Fantasy"],
+        )
+        self.assertEqual(
+            server._parse_llm_tags_response("<think>unclosed reasoning only"),
+            [],
+        )
+
+    def test_non_streaming_llm_errors_and_job_lifecycle(self):
+        mode = {"case": "500", "mem_calls": 0}
+        stop_gate = threading.Event()
+
+        def responder(body, headers, call_idx):
+            c = mode["case"]
+            if c == "500":
+                return (500, {"error": "upstream boom"})
+            if c == "null_content":
+                return {"choices": [{"message": {"content": None}}]}
+            if c == "partial_mem":
+                mode["mem_calls"] += 1
+                if mode["mem_calls"] == 1:
+                    return {"choices": [{"message": {"content": "First memory saved."}}]}
+                return (500, {"error": "second call failed"})
+            if c == "short_stop":
+                return [
+                    {"choices": [{"delta": {"content": "Short."}}]},
+                    lambda: stop_gate.wait(timeout=5),
+                    {"choices": [{"delta": {"content": " Should not appear."}}]},
+                    {"choices": [{"delta": {}, "finish_reason": "stop"}]},
+                ]
+            if c == "retry_ok":
+                return [
+                    {"choices": [{"delta": {"content": "Initial AI reply."}}]},
+                    {"choices": [{"delta": {}, "finish_reason": "stop"}]},
+                ]
+            return {"choices": [{"message": {"content": "ok"}}]}
+
+        orig_llm_url = server.LLM_URL
+        with MockLLMServer(chat_responder=responder) as llm:
+            server.LLM_URL = llm.url
+            try:
+                # 1. _call_llm_oneshot on 500 and content: null
+                mode["case"] = "500"
+                with self.assertRaises(urllib.error.HTTPError) as cm_500:
+                    server._call_llm_oneshot("sys", "usr")
+                self.assertEqual(cm_500.exception.code, 500)
+                cm_500.exception.close()
+
+                mode["case"] = "null_content"
+                self.assertEqual(server._call_llm_oneshot("sys", "usr"), "")
+
+                # 2. /summarize 400 (empty story) and 503 (upstream 500)
+                _, empty_sc = self._req("POST", "/api/scenarios", {"name": "Empty", "opening": ""})
+                _, empty_st = self._req("POST", "/api/stories", {"scenario_id": empty_sc["scenario"]["id"]})
+                empty_id = empty_st["story"]["id"]
+                with self.assertRaises(urllib.error.HTTPError) as cm_sum_400:
+                    self._req("POST", f"/api/stories/{empty_id}/summarize", {})
+                self.assertEqual(cm_sum_400.exception.code, 400)
+                cm_sum_400.exception.close()
+
+                _, created = self._req("POST", "/api/stories", {"scenario_id": "tavern"})
+                story_id = created["story"]["id"]
+
+                mode["case"] = "500"
+                with self.assertRaises(urllib.error.HTTPError) as cm_sum_503:
+                    self._req("POST", f"/api/stories/{story_id}/summarize", {})
+                self.assertEqual(cm_sum_503.exception.code, 503)
+                cm_sum_503.exception.close()
+
+                # 3. /cards/generate 400 (missing title) and 502 (upstream 500)
+                with self.assertRaises(urllib.error.HTTPError) as cm_card_400:
+                    self._req("POST", f"/api/stories/{story_id}/cards/generate", {"title": ""})
+                self.assertEqual(cm_card_400.exception.code, 400)
+                cm_card_400.exception.close()
+
+                with self.assertRaises(urllib.error.HTTPError) as cm_card_502:
+                    self._req("POST", f"/api/stories/{story_id}/cards/generate", {"title": "Aria"})
+                self.assertEqual(cm_card_502.exception.code, 502)
+                cm_card_502.exception.close()
+
+                # 4. _run_memory_maintenance partial-failure preserves succeeded memory
+                self._req("PATCH", f"/api/stories/{story_id}", {"settings": {"memory_bank_enabled": True}})
+                for i in range(17):
+                    self._req("POST", f"/api/stories/{story_id}/append", {"mode": "do", "text": f"step {i}"})
+                mode["case"] = "partial_mem"
+                server._run_memory_maintenance(story_id)
+                _, after_mem = self._req("GET", f"/api/stories/{story_id}")
+                self.assertEqual(len(after_mem["story"]["memories"]), 1)
+                self.assertEqual(after_mem["story"]["memories"][0]["text"], "First memory saved.")
+
+                # 5. Idle GET /generate/stream (done fallback for existing story, 404 for missing) & idle POST /stop
+                with urllib.request.urlopen(
+                    f"http://127.0.0.1:{self.port}/api/stories/{story_id}/generate/stream",
+                    timeout=5,
+                ) as idle_stream_resp:
+                    idle_sse = idle_stream_resp.read().decode("utf-8")
+                self.assertIn("event: done", idle_sse)
+                self.assertIn('"segment": null', idle_sse)
+
+                with self.assertRaises(urllib.error.HTTPError) as cm_stream_404:
+                    urllib.request.urlopen(
+                        f"http://127.0.0.1:{self.port}/api/stories/missing_story_id/generate/stream",
+                        timeout=5,
+                    )
+                self.assertEqual(cm_stream_404.exception.code, 404)
+                cm_stream_404.exception.close()
+
+                st_idle_stop, idle_stop = self._req("POST", f"/api/stories/{story_id}/stop", {})
+                self.assertEqual(st_idle_stop, 200)
+                self.assertFalse(idle_stop["stopped"])
+
+                # 6. <100-char continue-ai early /stop & GET /generate/stream?include_recent_finished=1
+                mode["case"] = "short_stop"
+                conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+                conn.request(
+                    "POST",
+                    f"/api/stories/{story_id}/generate",
+                    body=json.dumps({}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                )
+                resp = conn.getresponse()
+                buf = b""
+                while b"Short." not in buf:
+                    part = resp.read1(256)
+                    if not part:
+                        break
+                    buf += part
+                st_s, s_res = self._req("POST", f"/api/stories/{story_id}/stop", {})
+                self.assertEqual(st_s, 200)
+                self.assertTrue(s_res["stopped"])
+                stop_gate.set()
+                combined = buf.decode("utf-8", errors="replace") + resp.read().decode("utf-8", errors="replace")
+                conn.close()
+                self.assertIn("event: done", combined)
+                self.assertNotIn("Should not appear.", combined)
+
+                with urllib.request.urlopen(
+                    f"http://127.0.0.1:{self.port}/api/stories/{story_id}/generate/stream?include_recent_finished=1",
+                    timeout=5,
+                ) as fin_resp:
+                    fin_sse = fin_resp.read().decode("utf-8")
+                self.assertIn("event: done", fin_sse)
+
+                # 7. retry=True + upstream 500 preserves original AI segment (and /undo works)
+                mode["case"] = "retry_ok"
+                sse_ok = self._post_generate_sse(story_id, "look around")
+                self.assertIn("event: done", sse_ok)
+                _, before_retry = self._req("GET", f"/api/stories/{story_id}")
+                orig_seg_text = before_retry["story"]["segments"][-1]["text"]
+                self.assertEqual(orig_seg_text, "Initial AI reply.")
+
+                mode["case"] = "500"
+                req_retry = urllib.request.Request(
+                    f"http://127.0.0.1:{self.port}/api/stories/{story_id}/generate",
+                    data=json.dumps({"retry": True}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_retry, timeout=5) as retry_resp:
+                    retry_sse = retry_resp.read().decode("utf-8")
+                self.assertIn("event: error", retry_sse)
+                st_undo, undo_res = self._req("POST", f"/api/stories/{story_id}/undo", {})
+                self.assertEqual(st_undo, 200)
+                self.assertTrue(undo_res["undone"])
+                self.assertEqual(undo_res["story"]["segments"][-1]["text"], "Initial AI reply.")
+            finally:
+                server.LLM_URL = orig_llm_url
+
+    def test_script_hooks_stop_chaining_and_runner_errors(self):
+        # 1. stop=True in /append and guide mode
+        _, created = self._req("POST", "/api/stories", {"scenario_id": "tavern"})
+        story_id = created["story"]["id"]
+        init_len = len(created["story"]["segments"])
+
+        self._req(
+            "PATCH",
+            f"/api/stories/{story_id}",
+            {"builtin_script": {"enabled": True, "input": "stop = true; text;"}},
+        )
+        st_app, app_res = self._req("POST", f"/api/stories/{story_id}/append", {"mode": "do", "text": "halt"})
+        self.assertEqual(st_app, 200)
+        self.assertTrue(app_res["stopped"])
+        self.assertIsNone(app_res["segment"])
+        self.assertEqual(len(app_res["story"]["segments"]), init_len)
+
+        req_g = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}/api/stories/{story_id}/generate",
+            data=json.dumps({"mode": "guide", "text": "steer"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req_g, timeout=5) as g_resp:
+            g_sse = g_resp.read().decode("utf-8")
+        self.assertIn("event: done", g_sse)
+        _, after_g = self._req("GET", f"/api/stories/{story_id}")
+        self.assertEqual(len(after_g["story"]["segments"]), init_len)
+
+        # 2. stop=True in output hook suppresses appending AI segment
+        self._req(
+            "PATCH",
+            f"/api/stories/{story_id}",
+            {"builtin_script": {"enabled": True, "input": "text;", "output": "stop = true; text;"}},
+        )
+        orig_llm_url = server.LLM_URL
+        with MockLLMServer(
+            chat_responder=lambda b, h, i: [
+                {"choices": [{"delta": {"content": "Suppressed AI text."}}]},
+                {"choices": [{"delta": {}, "finish_reason": "stop"}]},
+            ]
+        ) as llm:
+            server.LLM_URL = llm.url
+            try:
+                out_sse = self._post_generate_sse(story_id, "trigger output stop")
+                self.assertIn("event: done", out_sse)
+                _, after_out = self._req("GET", f"/api/stories/{story_id}")
+                self.assertEqual(after_out["story"]["segments"][-1]["kind"], "do")
+            finally:
+                server.LLM_URL = orig_llm_url
+
+        # 3. Multi-script chaining (order, disabled skip, stop=True short-circuit, storyCards handoff, 60-log cap)
+        _, sc1 = self._req(
+            "POST",
+            "/api/scripts",
+            {
+                "name": "First",
+                "input": (
+                    "addStoryCard('chained', 'ChainCard', 'Item'); "
+                    "for (let i = 0; i < 65; i++) console.log('L' + i); "
+                    "text + ' [1]';"
+                ),
+            },
+        )
+        _, sc2 = self._req(
+            "POST",
+            "/api/scripts",
+            {"name": "Disabled", "input": "text + ' [disabled]';"},
+        )
+        _, sc3 = self._req(
+            "POST",
+            "/api/scripts",
+            {
+                "name": "Second",
+                "input": "state.sawCard = storyCards.some(c => c.keys === 'chained'); stop = true; text + ' [2]';",
+            },
+        )
+        _, sc4 = self._req(
+            "POST",
+            "/api/scripts",
+            {"name": "NeverRuns", "input": "state.ranFourth = true; text + ' [4]';"},
+        )
+        st_story = harness.load_story(story_id)
+        st_story.builtin_script["enabled"] = False
+        st_story.attached_scripts = [
+            {"script_id": sc1["script"]["id"], "enabled": True},
+            {"script_id": sc2["script"]["id"], "enabled": False},
+            {"script_id": sc3["script"]["id"], "enabled": True},
+            {"script_id": sc4["script"]["id"], "enabled": True},
+        ]
+        chain_res = harness.run_story_scripts(st_story, "input", "base")
+        self.assertTrue(chain_res["stop"])
+        self.assertEqual(chain_res["text"], "base [1] [2]")
+        self.assertTrue(st_story.script_state.get("sawCard"))
+        self.assertNotIn("ranFourth", st_story.script_state)
+        self.assertEqual(len(st_story.script_logs), 60)
+
+        # 4. script_runner.run_js_hook error paths & story card API bounds
+        # Syntax/runtime error in library vs hook
+        lib_err = script_runner.run_js_hook(hook="input", library="const x = (", code="text;")
+        self.assertFalse(lib_err["ok"])
+        self.assertTrue(lib_err["error"])
+
+        hook_err = script_runner.run_js_hook(hook="input", code="throw new Error('boom');")
+        self.assertFalse(hook_err["ok"])
+        self.assertIn("boom", hook_err["error"])
+
+        # Card API bounds (out-of-range index throws Story card index out of range)
+        upd_err = script_runner.run_js_hook(hook="input", code="updateStoryCard(99, 'k', 'e'); text;")
+        self.assertFalse(upd_err["ok"])
+        self.assertIn("Story card index out of range", upd_err["error"])
+
+        rem_err = script_runner.run_js_hook(hook="input", code="removeStoryCard(-1); text;")
+        self.assertFalse(rem_err["ok"])
+        self.assertIn("Story card index out of range", rem_err["error"])
+
+        # TimeoutExpired & invalid stdout JSON & >8MB stdin rejection
+        with mock.patch("script_runner.subprocess.run", side_effect=script_runner.subprocess.TimeoutExpired("node", 8.0)):
+            to_res = script_runner.run_js_hook(hook="input", code="text;")
+        self.assertFalse(to_res["ok"])
+        self.assertIn("timed out", to_res["error"])
+
+        fake_proc = mock.Mock(returncode=0, stdout="{not-json", stderr="")
+        with mock.patch("script_runner.subprocess.run", return_value=fake_proc):
+            bad_json_res = script_runner.run_js_hook(hook="input", code="text;")
+        self.assertFalse(bad_json_res["ok"])
+        self.assertIn("Invalid output", bad_json_res["error"])
+
+        # >8MB stdin fails cleanly in Node runner
+        huge_res = script_runner.run_js_hook(hook="input", code="text;", text="A" * (8 * 1024 * 1024 + 1024))
+        self.assertFalse(huge_res["ok"])
+
+
+class ScenarioTagsTest(_IsolatedStateMixin):
     def setUp(self) -> None:
-        self.tmp = TemporaryDirectory()
-        self.orig_scenarios_dir = harness.SCENARIOS_DIR
-        self.orig_stories_dir = harness.STORIES_DIR
-        self.orig_tag_library_path = harness.TAG_LIBRARY_PATH
-        harness.SCENARIOS_DIR = Path(self.tmp.name) / "scenarios"
-        harness.STORIES_DIR = Path(self.tmp.name) / "stories"
-        harness.TAG_LIBRARY_PATH = Path(self.tmp.name) / "tag_library.json"
+        super().setUp()
         harness.ensure_scenarios_dir()
         harness.ensure_stories_dir()
-
-    def tearDown(self) -> None:
-        harness.SCENARIOS_DIR = self.orig_scenarios_dir
-        harness.STORIES_DIR = self.orig_stories_dir
-        harness.TAG_LIBRARY_PATH = self.orig_tag_library_path
-        self.tmp.cleanup()
 
     def test_normalize_and_parse_tags(self) -> None:
         tags = harness.normalize_scenario_tags([
@@ -3066,7 +3881,7 @@ class ScenarioTagsTest(unittest.TestCase):
     def test_import_and_auto_tags_endpoints(self) -> None:
         httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.RPGRequestHandler)
         port = httpd.server_address[1]
-        t = threading.Thread(target=httpd.serve_forever, daemon=True)
+        t = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         t.start()
         orig_oneshot = server._call_llm_oneshot
         orig_ctx = server.get_effective_max_context
@@ -3107,6 +3922,374 @@ class ScenarioTagsTest(unittest.TestCase):
             server.get_effective_max_context = orig_ctx
             httpd.shutdown()
             httpd.server_close()
+
+
+class QuickWinsTests(_IsolatedStateMixin):
+    def setUp(self):
+        super().setUp()
+        harness.STORIES_DIR.mkdir(parents=True, exist_ok=True)
+        harness.SCRIPTS_DIR.mkdir(parents=True, exist_ok=True)
+
+    def test_context_script_recent_story_marker_and_wholesale_flag(self):
+        story = harness.Story(
+            id="qw_ctx_marker",
+            title="Marker Test",
+            plot_essentials="You are a ranger.",
+            segments=[
+                harness.Segment(id="s1", kind="opening", text="Old opening scene. " * 20),
+                harness.Segment(id="s2", kind="ai", text="Middle narration. " * 20),
+                harness.Segment(id="s3", kind="do", text="> You draw your silver blade."),
+            ],
+            builtin_script={
+                "enabled": True,
+                "library": "",
+                "input": "",
+                "context": (
+                    "const modifier = (text) => {\n"
+                    "  const idx = text.indexOf('Recent Story:\\n');\n"
+                    "  if (idx === -1) return { text: 'MISSING_MARKER' };\n"
+                    "  const head = text.slice(0, idx);\n"
+                    "  const body = text.slice(idx + 'Recent Story:\\n'.length);\n"
+                    "  return { text: head + '[BRAIN]\\n\\nRecent Story:\\n' + body.slice(200) };\n"
+                    "};\n"
+                    "modifier(text);\n"
+                ),
+                "output": "",
+            },
+        )
+        plan = harness.build_context_plan(story, apply_context_scripts=True)
+        self.assertFalse(plan["replaced_wholesale"])
+        joined = "\n".join(m["content"] for m in plan["messages"])
+        self.assertIn("[BRAIN]", joined)
+        self.assertIn("You draw your silver blade.", joined)
+        self.assertNotIn("MISSING_MARKER", joined)
+
+        # Wholesale replacement sets replaced_wholesale=True and drops system prompt (including Response Budget)
+        story.builtin_script["context"] = "const modifier = (text) => ({ text: 'META_CARD_PROMPT' }); modifier(text);"
+        plan_w = harness.build_context_plan(story, apply_context_scripts=True)
+        self.assertTrue(plan_w["replaced_wholesale"])
+        self.assertEqual(plan_w["messages"], [{"role": "user", "content": "META_CARD_PROMPT"}])
+
+    def test_response_budget_in_system_prompt(self):
+        story = harness.Story(
+            id="qw_budget",
+            title="Budget Test",
+            segments=[harness.Segment(id="s1", kind="opening", text="A quiet tavern.")],
+            settings=harness.StorySettings(
+                max_tokens=200,
+                reasoning_effort="medium",
+                thinking_max_tokens=512,
+                raw_model_output=False,
+            ),
+        )
+        plan = harness.build_context_plan(story, thinking_active=True)
+        sys_msg = plan["messages"][0]["content"]
+        self.assertIn("## Response Budget", sys_msg)
+        self.assertIn("~200 tokens (~150 words)", sys_msg)
+        self.assertIn("Thinking limit: ~512 tokens.", sys_msg)
+
+        story.settings.thinking_max_tokens = None
+        plan_unlim = harness.build_context_plan(story, thinking_active=True)
+        self.assertIn("Thinking limit: unlimited.", plan_unlim["messages"][0]["content"])
+
+        plan_off = harness.build_context_plan(story, thinking_active=False)
+        self.assertNotIn("Thinking limit:", plan_off["messages"][0]["content"])
+
+        story.settings.raw_model_output = True
+        plan_raw = harness.build_context_plan(story, thinking_active=True)
+        self.assertNotIn("## Response Budget", plan_raw["messages"][0]["content"])
+
+    def test_tune_auto_cards_defaults_and_reconcile_community_scripts(self):
+        sample_lib = (
+            "DEFAULT_CARD_CREATION_COOLDOWN: 40\n"
+            "DEFAULT_DETECT_TITLES_FROM_INPUTS: false\n"
+            "DEFAULT_NEW_CARDS_DO_MEMORY_UPDATES: false\n"
+            "IS_AC_ENABLED_BY_DEFAULT: false\n"
+        )
+        tuned = harness._tune_auto_cards_defaults(sample_lib)
+        self.assertIn("DEFAULT_CARD_CREATION_COOLDOWN: 12", tuned)
+        self.assertIn("DEFAULT_DETECT_TITLES_FROM_INPUTS: true", tuned)
+        self.assertIn("DEFAULT_NEW_CARDS_DO_MEMORY_UPDATES: true", tuned)
+
+        # Seed local base community-inner-self script so reconciliation builds combo offline
+        harness.save_script(
+            harness.Script(
+                id="community-inner-self",
+                name="Inner Self",
+                library=sample_lib,
+            )
+        )
+        reconciled = harness.reconcile_community_scripts([
+            {"script_id": "custom-1", "enabled": True},
+            {"script_id": "community-inner-self", "enabled": True},
+            {"script_id": "community-auto-cards", "enabled": True},
+        ])
+        self.assertEqual(
+            reconciled,
+            [
+                {"script_id": "custom-1", "enabled": True},
+                {"script_id": "community-inner-self-ac", "enabled": True},
+            ],
+        )
+        combo = harness.load_script("community-inner-self-ac")
+        self.assertIsNotNone(combo)
+        self.assertIn("IS_AC_ENABLED_BY_DEFAULT: true", combo.library)
+        self.assertIn("DEFAULT_CARD_CREATION_COOLDOWN: 12", combo.library)
+
+    def test_clear_llm_caches_clears_all_seven_caches(self):
+        url = "http://127.0.0.1:9999"
+        with server._llm_cache_lock:
+            server._detected_llama_urls.add(url)
+            server._discovered_models_cache[url] = ["m1"]
+            server._discovered_max_ctx_cache[url] = 8192
+            server._discovered_model_max_ctx[url] = {"m1": 8192}
+            server._discovered_thinking_mode_cache[url] = "effort"
+            server._discovered_thinking_levels_cache[url] = ["off", "high"]
+            server._discovered_model_thinking_cache[url] = {"m1": "effort"}
+
+        server._clear_llm_caches(url)
+        with server._llm_cache_lock:
+            self.assertNotIn(url, server._detected_llama_urls)
+            self.assertNotIn(url, server._discovered_models_cache)
+            self.assertNotIn(url, server._discovered_max_ctx_cache)
+            self.assertNotIn(url, server._discovered_model_max_ctx)
+            self.assertNotIn(url, server._discovered_thinking_mode_cache)
+            self.assertNotIn(url, server._discovered_thinking_levels_cache)
+            self.assertNotIn(url, server._discovered_model_thinking_cache)
+
+    def test_format_player_text_and_token_helpers(self):
+        # \bme\b rewritten outside quotes, preserved inside quotes
+        self.assertEqual(
+            harness.format_player_text("do", 'tell him to follow me and say "Give me my sword"'),
+            'You tell him to follow you and say "Give me my sword"',
+        )
+        # Third-person "I'm ready" does not strip "I" leaving "'m ready"
+        self.assertEqual(
+            harness.format_player_text("do", "I'm ready to fight", third_person=True, character_name="Kael"),
+            "Kael I'm ready to fight.",
+        )
+        # Multi-quote "say" preserves internal quotes
+        self.assertEqual(
+            harness.format_player_text("say", '"Wait," she whispers, "stop!"'),
+            'You say, ""Wait," she whispers, "stop!""',
+        )
+        # Single outer quotes still stripped
+        self.assertEqual(
+            harness.format_player_text("say", '"Hello there"'),
+            'You say, "Hello there"',
+        )
+        # Non-ASCII/CJK token estimation and word-boundary trimming
+        cjk = "東京タワーの展望台"
+        self.assertGreaterEqual(harness.estimate_tokens(cjk), len(cjk))
+        trimmed = harness._trim_to_token_budget("alpha beta gamma delta epsilon zeta", 4)
+        self.assertLessEqual(harness.estimate_tokens(trimmed), 4)
+        self.assertFalse(trimmed.endswith("epsil"))
+
+    def test_text_presets_and_pinned_card_import(self):
+        # 1. remove_repeated_leading_sentences preserves paragraph breaks (\n\n)
+        cleaned, removed = harness.remove_repeated_leading_sentences(
+            "You step into the hall.\n\nA cold draft sweeps past.\n\nShadows stir.",
+            ["You step into the hall."],
+        )
+        self.assertEqual(removed, ["You step into the hall."])
+        self.assertEqual(cleaned, "A cold draft sweeps past.\n\nShadows stir.")
+
+        # 2. format_player_text with unbalanced quotes
+        self.assertEqual(
+            harness.format_player_text("say", '"Hold on'),
+            'You say, ""Hold on"',
+        )
+
+        # 3. save_endpoint_config presets: save_preset_name, activate_preset_id, delete_preset_id, clear_api_key
+        saved1 = harness.save_endpoint_config({
+            "llm_url": "https://api.example.com/v1",
+            "model": "model-1",
+            "provider_type": "openai_compat",
+            "api_key": "sk-secret-1",
+            "save_preset_name": "Cloud Preset",
+        })
+        self.assertEqual(len(saved1["presets"]), 1)
+        preset_id = saved1["presets"][0]["id"]
+        self.assertEqual(saved1["presets"][0]["name"], "Cloud Preset")
+
+        saved2 = harness.save_endpoint_config({
+            "llm_url": "http://127.0.0.1:8080",
+            "model": "local-model",
+            "provider_type": "llama_cpp",
+            "clear_api_key": True,
+        })
+        self.assertEqual(saved2["api_key"], "")
+
+        activated = harness.save_endpoint_config({"activate_preset_id": preset_id})
+        self.assertEqual(activated["llm_url"], "https://api.example.com/v1")
+        self.assertEqual(activated["model"], "model-1")
+        self.assertEqual(activated["api_key"], "sk-secret-1")
+
+        deleted = harness.save_endpoint_config({"delete_preset_id": preset_id})
+        self.assertEqual(deleted["presets"], [])
+
+        # 4. Pinned-card import without keys preserves card
+        imported_sc = harness.import_aidungeon_json({
+            "details": {"title": "Pinned Test", "type": "simple"},
+            "scenario": {
+                "storyCards": [
+                    {"id": "p1", "title": "World Rule", "type": "World", "keys": "", "value": "Gravity is halved.", "isPinned": True}
+                ]
+            },
+        })
+        self.assertEqual(len(imported_sc.story_cards), 1)
+        self.assertTrue(imported_sc.story_cards[0].is_pinned)
+        self.assertEqual(imported_sc.story_cards[0].keys, "")
+
+    def test_persistence_corrupt_json_null_fields_and_safe_id(self):
+        # 1. _safe_id rejects empty/punctuation-only inputs and strips unsafe characters
+        for bad in ("", "   ", "!!!", "..//..", "@#$%"):
+            with self.assertRaises(ValueError):
+                harness._safe_id(bad)
+        self.assertEqual(harness._safe_id("../etc"), "etc")
+
+        # 2. Corrupt JSON handling in load_*, list_*, and _read_settings_doc
+        harness.ensure_stories_dir()
+        harness.ensure_scenarios_dir()
+        harness.ensure_scripts_dir()
+        (harness.STORIES_DIR / "corrupt_story.json").write_text("{bad json", encoding="utf-8")
+        (harness.SCENARIOS_DIR / "corrupt_sc.json").write_text("{bad json", encoding="utf-8")
+        (harness.SCRIPTS_DIR / "corrupt_script.json").write_text("{bad json", encoding="utf-8")
+        harness._settings_file().write_text("{bad json", encoding="utf-8")
+
+        self.assertIsNone(harness.load_story("corrupt_story"))
+        self.assertIsNone(harness.load_scenario("corrupt_sc"))
+        self.assertIsNone(harness.load_script("corrupt_script"))
+        self.assertEqual([s["id"] for s in harness.list_stories() if s["id"] == "corrupt_story"], [])
+        self.assertEqual([s["id"] for s in harness.list_scenarios() if s["id"] == "corrupt_sc"], [])
+        self.assertEqual([s["id"] for s in harness.list_scripts() if s["id"] == "corrupt_script"], [])
+        self.assertEqual(harness._read_settings_doc(), {})
+
+        # 3. Explicit null fields in from_dict
+        seg = harness.Segment.from_dict({"id": None, "kind": None, "text": None, "variants": None, "variant_idx": None})
+        self.assertEqual(seg.kind, "story")
+        self.assertEqual(seg.text, "")
+        card = harness.StoryCard.from_dict({"id": None, "title": None, "keys": None, "entry": None, "is_pinned": None})
+        self.assertEqual(card.title, "Untitled Card")
+        self.assertFalse(card.is_pinned)
+        cfg = harness.StorySettings.from_dict({"temperature": None, "max_tokens": None, "context_length": None, "reasoning_effort": None})
+        self.assertGreater(cfg.max_tokens, 0)
+        self.assertGreater(cfg.context_length, 0)
+        st = harness.Story.from_dict({"id": "null_st", "title": None, "segments": None, "story_cards": None, "memories": None, "settings": None})
+        self.assertEqual(st.segments, [])
+        self.assertEqual(st.story_cards, [])
+        sc = harness.Scenario.from_dict({"id": "null_sc", "name": None, "tags": None, "choices": None, "story_cards": None})
+        self.assertEqual(sc.tags, [])
+        self.assertEqual(sc.choices, [])
+
+        # 4. Concurrent file writes across threads produce valid JSON without corruption
+        errors = []
+        sc_obj = harness.Scenario(id="conc_sc", name="Concurrent", opening="Start.")
+        st_obj = harness.Story(id="conc_st", title="Concurrent")
+
+        def write_worker(idx: int):
+            try:
+                sc_obj.description = f"desc-{idx}"
+                harness.save_scenario(sc_obj)
+                st_obj.story_summary = f"sum-{idx}"
+                harness.save_story(st_obj)
+            except Exception as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=write_worker, args=(i,)) for i in range(12)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=5.0)
+        self.assertEqual(errors, [])
+        self.assertIsNotNone(harness.load_scenario("conc_sc"))
+        self.assertIsNotNone(harness.load_story("conc_st"))
+
+    def test_character_creator_quickstart_and_mc_script_reconcile(self):
+        cc_sc = harness.create_scenario(
+            name="Quickstart Hero",
+            scenario_type="character_creator",
+            opening="Welcome ${character.name} (${character.gender}) to the Realm.",
+            story_cards=[
+                {"id": "c1", "title": "Knight", "card_type": "Class", "keys": "knight", "entry": "Armored warrior.", "use_for_character_creation": True},
+            ],
+        )
+        cc_story = harness.create_story_from_scenario(cc_sc.id, quickstart=True)
+        self.assertNotIn("${character.name}", cc_story.world_description)
+        self.assertNotIn("${character.gender}", cc_story.world_description)
+        self.assertTrue(cc_story.character_name)
+
+        orig_fetch = harness._fetch_community_source
+
+        def fake_fetch(raw_base, filename, timeout=20):
+            if "Inner-Self" in raw_base:
+                return "const MainSettings = { InnerSelf: { IS_AC_ENABLED_BY_DEFAULT: false } };" if filename == "library.js" else "text;"
+            return "text;"
+
+        harness._fetch_community_source = fake_fetch
+        try:
+            extra_scripts = [harness.create_script(name=f"Extra {i}", input_code="text;") for i in range(11)]
+            mc_sc = harness.create_scenario(
+                name="MC Merge",
+                scenario_type="multiple_choice",
+                story_cards=[
+                    {"id": "parent_card", "title": "Parent", "keys": "parent", "entry": "Inherited parent lore."},
+                ],
+                choices=[
+                    {
+                        "id": "branch1",
+                        "label": "Branch One",
+                        "opening": "Opening branch.",
+                        "story_cards": [
+                            {"id": "child_card", "title": "Child", "keys": "child", "entry": "Child lore."},
+                        ],
+                        "attached_scripts": [
+                            {"script_id": "community-inner-self", "enabled": True},
+                            *[{"script_id": s.id, "enabled": True} for s in extra_scripts],
+                        ],
+                    }
+                ],
+            )
+            mc_story = harness.create_story_from_scenario(
+                mc_sc.id, choice_id="branch1", enable_auto_cards=True
+            )
+            card_ids = [c.id for c in mc_story.story_cards]
+            self.assertIn("parent_card", card_ids)
+            self.assertIn("child_card", card_ids)
+            self.assertLessEqual(len(mc_story.attached_scripts), 10)
+            comm_ids = [s["script_id"] for s in mc_story.attached_scripts if s["script_id"].startswith("community-")]
+            self.assertEqual(comm_ids, ["community-inner-self-ac"])
+        finally:
+            harness._fetch_community_source = orig_fetch
+
+    def test_settings_presets_cap_and_scenario_seeding(self):
+        import stat
+
+        harness._write_settings_doc({"custom_flag": "keep-me", "endpoint": {"llm_url": "http://127.0.0.1:8080"}})
+        harness.save_default_settings(harness.StorySettings(temperature=0.77))
+        raw_doc = harness._read_settings_doc()
+        self.assertEqual(raw_doc.get("custom_flag"), "keep-me")
+        self.assertEqual(raw_doc.get("temperature"), 0.77)
+        self.assertEqual(stat.S_IMODE(harness._settings_file().stat().st_mode), 0o600)
+
+        for i in range(22):
+            harness.save_endpoint_config({
+                "llm_url": "http://127.0.0.1:8080",
+                "save_preset_name": f"Preset {i}",
+            })
+        loaded_ep = harness.load_endpoint_config()
+        self.assertEqual(len(loaded_ep["presets"]), 20)
+        self.assertEqual(loaded_ep["presets"][-1]["name"], "Preset 21")
+
+        for p in list(harness.SCENARIOS_DIR.glob("*")):
+            p.unlink()
+        harness.save_scenario(harness.Scenario(id="imported_first", name="Imported", opening="Hello"))
+        harness.ensure_scenarios_dir()
+        self.assertTrue((harness.SCENARIOS_DIR / ".seeded").exists())
+        self.assertIsNotNone(harness.load_scenario("tavern"))
+        (harness.SCENARIOS_DIR / "tavern.json").unlink()
+        harness.ensure_scenarios_dir()
+        self.assertIsNone(harness.load_scenario("tavern"))
 
 
 if __name__ == "__main__":

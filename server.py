@@ -6,6 +6,7 @@ import json
 import mimetypes
 import os
 import re
+import signal
 import subprocess
 import sys
 import threading
@@ -68,6 +69,7 @@ from harness import (
     normalize_scenario_tags,
     public_endpoint_config,
     push_undo_snapshot,
+    reconcile_community_scripts,
     redo_story,
     register_tags_in_library,
     remove_repeated_leading_sentences,
@@ -90,6 +92,7 @@ LOGS_DIR = BASE_DIR / "logs"
 
 LLM_URL = os.environ.get("LLM_URL", "http://127.0.0.1:8080").rstrip("/")
 _BOOT_LLM_URL = LLM_URL
+_llm_cache_lock = threading.Lock()
 _detected_llama_urls: set[str] = set()
 _discovered_models_cache: dict[str, list[str]] = {}
 _discovered_max_ctx_cache: dict[str, int] = {}
@@ -97,6 +100,28 @@ _discovered_model_max_ctx: dict[str, dict[str, int]] = {}
 _discovered_thinking_mode_cache: dict[str, str] = {}
 _discovered_thinking_levels_cache: dict[str, list[str]] = {}
 _discovered_model_thinking_cache: dict[str, dict[str, str]] = {}
+
+
+def _clear_llm_caches(url: str | None = None) -> None:
+    """Clear cached LLM discovery state for a specific URL, or all URLs when None."""
+    with _llm_cache_lock:
+        if url is None:
+            _detected_llama_urls.clear()
+            _discovered_models_cache.clear()
+            _discovered_max_ctx_cache.clear()
+            _discovered_model_max_ctx.clear()
+            _discovered_thinking_mode_cache.clear()
+            _discovered_thinking_levels_cache.clear()
+            _discovered_model_thinking_cache.clear()
+        else:
+            base = url.rstrip("/")
+            _detected_llama_urls.discard(base)
+            _discovered_models_cache.pop(base, None)
+            _discovered_max_ctx_cache.pop(base, None)
+            _discovered_model_max_ctx.pop(base, None)
+            _discovered_thinking_mode_cache.pop(base, None)
+            _discovered_thinking_levels_cache.pop(base, None)
+            _discovered_model_thinking_cache.pop(base, None)
 
 
 def _active_endpoint() -> dict[str, Any]:
@@ -155,8 +180,9 @@ def _is_llama_cpp(cfg: dict[str, Any]) -> bool:
     if ptype == "openai_compat":
         return False
     url = str(cfg.get("llm_url") or "").rstrip("/")
-    if url in _detected_llama_urls:
-        return True
+    with _llm_cache_lock:
+        if url in _detected_llama_urls:
+            return True
     parsed = urllib.parse.urlparse(url)
     host = (parsed.hostname or "").lower()
     if parsed.scheme == "https" or cfg.get("api_key"):
@@ -188,7 +214,8 @@ def _resolve_model_name(cfg: dict[str, Any]) -> str:
     if chosen:
         return chosen
     url = str(cfg.get("llm_url") or "").rstrip("/")
-    cached = _discovered_models_cache.get(url) or []
+    with _llm_cache_lock:
+        cached = list(_discovered_models_cache.get(url) or [])
     if cached:
         return cached[0]
     try:
@@ -199,9 +226,8 @@ def _resolve_model_name(cfg: dict[str, Any]) -> str:
         )
         with _safe_urlopen(req, timeout=2.0) as resp:
             mdata = json.loads(resp.read().decode("utf-8", errors="replace"))
-            ids = [str(m.get("id")) for m in (mdata.get("data") or []) if m.get("id")]
+            ids = _cache_models_payload(url, mdata)
             if ids:
-                _discovered_models_cache[url] = ids
                 return ids[0]
     except Exception:
         pass
@@ -229,7 +255,9 @@ def _resolve_supported_effort(
     """Coerce an effort level to the closest supported level cached for active_url or inferred from model_id."""
     if effort == "off":
         return "off"
-    levels = _discovered_thinking_levels_cache.get(active_url.rstrip("/"))
+    with _llm_cache_lock:
+        levels = _discovered_thinking_levels_cache.get(active_url.rstrip("/"))
+        levels = list(levels) if levels else None
     if not levels and model_id:
         inferred_mode = _infer_thinking_mode_from_model(model_id)
         levels = _infer_thinking_levels_from_model(model_id, inferred_mode)
@@ -541,15 +569,17 @@ def _probe_llama_props(active_url: str, api_key: str) -> tuple[int | None, str |
             n_ctx = data[0].get("n_ctx")
         if found_ctx is None and isinstance(n_ctx, (int, float)) and int(n_ctx) >= 1024:
             found_ctx = int(n_ctx)
-            _discovered_max_ctx_cache[base] = found_ctx
+            with _llm_cache_lock:
+                _discovered_max_ctx_cache[base] = found_ctx
         if found_ctx is not None and (found_thinking is not None or path != "/props"):
             break
     if found_thinking is not None:
-        _discovered_thinking_mode_cache[base] = found_thinking
-        if found_thinking == "effort" and found_levels is not None:
-            _discovered_thinking_levels_cache[base] = found_levels
-        else:
-            _discovered_thinking_levels_cache.pop(base, None)
+        with _llm_cache_lock:
+            _discovered_thinking_mode_cache[base] = found_thinking
+            if found_thinking == "effort" and found_levels is not None:
+                _discovered_thinking_levels_cache[base] = list(found_levels)
+            else:
+                _discovered_thinking_levels_cache.pop(base, None)
     return found_ctx, found_thinking, found_levels
 
 
@@ -603,15 +633,16 @@ def _cache_models_payload(active_url: str, mdata: Any) -> list[str]:
             think_map[mid] = _infer_thinking_mode_from_model(
                 mid, supp if isinstance(supp, list) else None
             )
-    _discovered_models_cache[base] = models
-    if ctx_map:
-        _discovered_model_max_ctx[base] = ctx_map
-    else:
-        _discovered_model_max_ctx.pop(base, None)
-    if think_map:
-        _discovered_model_thinking_cache[base] = think_map
-    else:
-        _discovered_model_thinking_cache.pop(base, None)
+    with _llm_cache_lock:
+        _discovered_models_cache[base] = list(models)
+        if ctx_map:
+            _discovered_model_max_ctx[base] = ctx_map
+        else:
+            _discovered_model_max_ctx.pop(base, None)
+        if think_map:
+            _discovered_model_thinking_cache[base] = think_map
+        else:
+            _discovered_model_thinking_cache.pop(base, None)
     return models
 
 
@@ -619,7 +650,8 @@ def get_effective_max_context() -> int | None:
     """Return the active LLM's current max context length (llama.cpp /props or /v1/models)."""
     cfg = _active_endpoint()
     active_url = str(cfg.get("llm_url") or LLM_URL).rstrip("/")
-    cached = _discovered_max_ctx_cache.get(active_url)
+    with _llm_cache_lock:
+        cached = _discovered_max_ctx_cache.get(active_url)
     if cached is not None:
         return cached
     parsed = urllib.parse.urlparse(active_url)
@@ -629,12 +661,13 @@ def get_effective_max_context() -> int | None:
         if llama_ctx is not None:
             return llama_ctx
     # Fallback to per-model context length discovered from /v1/models (OpenRouter, vLLM, etc.)
-    model_map = _discovered_model_max_ctx.get(active_url) or {}
+    with _llm_cache_lock:
+        model_map = dict(_discovered_model_max_ctx.get(active_url) or {})
+        discovered = list(_discovered_models_cache.get(active_url) or [])
     if model_map:
         chosen = str(cfg.get("model") or "").strip()
         if chosen and chosen in model_map:
             return model_map[chosen]
-        discovered = _discovered_models_cache.get(active_url) or []
         if discovered and discovered[0] in model_map:
             return model_map[discovered[0]]
     return None
@@ -672,7 +705,8 @@ def check_llm_status() -> dict[str, Any]:
                 data = json.loads(body) if body.strip() else {}
                 status_val = data.get("status", "ok")
                 if "status" in data:
-                    _detected_llama_urls.add(active_url)
+                    with _llm_cache_lock:
+                        _detected_llama_urls.add(active_url)
                 if resp.status == 200 and status_val == "ok":
                     status_info["state"] = "ready"
                     status_info["detail"] = "Model loaded and ready"
@@ -736,20 +770,24 @@ def check_llm_status() -> dict[str, Any]:
         active_model = str(status_info.get("model") or "").strip()
         llama_thinking: str | None = None
         llama_levels: list[str] | None = None
-        if probe_health or active_url in _detected_llama_urls:
+        with _llm_cache_lock:
+            is_detected_llama = active_url in _detected_llama_urls
+        if probe_health or is_detected_llama:
             llama_ctx, llama_thinking, llama_levels = _probe_llama_props(active_url, api_key)
             if llama_ctx is not None:
                 status_info["max_context"] = llama_ctx
                 status_info["max_context_source"] = "llama.cpp"
         if status_info["max_context"] is None:
-            model_map = _discovered_model_max_ctx.get(active_url) or {}
+            with _llm_cache_lock:
+                model_map = dict(_discovered_model_max_ctx.get(active_url) or {})
             if active_model and active_model in model_map:
                 status_info["max_context"] = model_map[active_model]
                 status_info["max_context_source"] = "model"
         if llama_thinking is not None:
             status_info["thinking_mode"] = llama_thinking
         else:
-            tmap = _discovered_model_thinking_cache.get(active_url) or {}
+            with _llm_cache_lock:
+                tmap = dict(_discovered_model_thinking_cache.get(active_url) or {})
             if active_model and active_model in tmap:
                 status_info["thinking_mode"] = tmap[active_model]
             else:
@@ -761,17 +799,14 @@ def check_llm_status() -> dict[str, Any]:
                 else _infer_thinking_levels_from_model(active_model, "effort")
             )
             status_info["thinking_levels"] = resolved_levels
-            _discovered_thinking_levels_cache[active_url] = resolved_levels
+            with _llm_cache_lock:
+                _discovered_thinking_levels_cache[active_url] = list(resolved_levels)
         elif status_info["thinking_mode"] == "toggle":
             status_info["thinking_levels"] = ["off", "on"]
         else:
             status_info["thinking_levels"] = []
     else:
-        _discovered_max_ctx_cache.pop(active_url, None)
-        _discovered_model_max_ctx.pop(active_url, None)
-        _discovered_thinking_mode_cache.pop(active_url, None)
-        _discovered_thinking_levels_cache.pop(active_url, None)
-        _discovered_model_thinking_cache.pop(active_url, None)
+        _clear_llm_caches(active_url)
 
     return status_info
 
@@ -1135,10 +1170,7 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
             except ValueError as e:
                 self._send_error_json(400, str(e))
                 return
-            saved_url = str(saved.get("llm_url") or "").rstrip("/")
-            _discovered_models_cache.pop(saved_url, None)
-            _discovered_max_ctx_cache.pop(saved_url, None)
-            _discovered_model_max_ctx.pop(saved_url, None)
+            _clear_llm_caches()
             self._send_json(
                 200,
                 {
@@ -1493,7 +1525,7 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                 if "builtin_script" in body and isinstance(body["builtin_script"], dict):
                     sc.builtin_script = _normalize_builtin_script(body["builtin_script"])
                 if "attached_scripts" in body and isinstance(body["attached_scripts"], list):
-                    sc.attached_scripts = _normalize_attached_scripts(body["attached_scripts"])
+                    sc.attached_scripts = reconcile_community_scripts(body["attached_scripts"])
                 save_scenario(sc)
                 sc_dict = sc.to_dict()
             self._send_json(200, {"scenario": sc_dict})
@@ -1533,7 +1565,7 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                 if "builtin_script" in body and isinstance(body["builtin_script"], dict):
                     story.builtin_script = _normalize_builtin_script(body["builtin_script"])
                 if "attached_scripts" in body and isinstance(body["attached_scripts"], list):
-                    story.attached_scripts = _normalize_attached_scripts(body["attached_scripts"])
+                    story.attached_scripts = reconcile_community_scripts(body["attached_scripts"])
                 if "script_state" in body and isinstance(body["script_state"], dict):
                     story.script_state = dict(body["script_state"])
                 if "quests" in body and isinstance(body["quests"], list):
@@ -1611,6 +1643,10 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
             if not deleted:
                 self._send_error_json(404, "Story not found")
                 return
+            with _story_locks_guard:
+                lock = _story_locks.get(story_id)
+                if lock is not None and not lock.locked():
+                    _story_locks.pop(story_id, None)
             self._send_json(200, {"deleted": True})
             return
 
@@ -1971,11 +2007,25 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                 save_story(story)
 
             context_stopped = False
+            replaced_wholesale = False
             used_memory_ids: set[str] = set()
             messages: list[dict[str, str]] = []
             settings = story.settings
             if not input_stopped:
                 max_ctx = get_effective_max_context()
+                cfg_for_plan = _active_endpoint()
+                active_url_for_plan = str(cfg_for_plan.get("llm_url") or LLM_URL).rstrip("/")
+                eff_for_plan = (
+                    story.settings.reasoning_effort
+                    or ("medium" if story.settings.enable_thinking else "off")
+                ).strip().lower()
+                if eff_for_plan not in _CANONICAL_EFFORT_ORDER:
+                    eff_for_plan = "medium" if story.settings.enable_thinking else "off"
+                eff_for_plan = _resolve_supported_effort(
+                    eff_for_plan,
+                    active_url_for_plan,
+                    model_id=_resolve_model_name(cfg_for_plan),
+                )
                 plan = build_context_plan(
                     story,
                     apply_context_scripts=True,
@@ -1984,8 +2034,10 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                     retry_instructions=retry_instructions,
                     previous_draft=previous_draft,
                     max_context_limit=max_ctx,
+                    thinking_active=(eff_for_plan != "off"),
                 )
                 context_stopped = bool(plan.get("script_stop"))
+                replaced_wholesale = bool(plan.get("replaced_wholesale", False))
                 if not context_stopped:
                     used_memory_ids = {
                         m["id"] for m in plan.get("used_memories", []) if isinstance(m, dict) and m.get("id")
@@ -2044,6 +2096,7 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                 "guide_text": guide_text,
                 "prior_variants": prior_variants,
                 "used_memory_ids": used_memory_ids,
+                "replaced_wholesale": replaced_wholesale,
             },
             daemon=True,
         )
@@ -2062,6 +2115,7 @@ def _run_generation_job(
     guide_text: str,
     prior_variants: list[str],
     used_memory_ids: set[str],
+    replaced_wholesale: bool = False,
 ) -> None:
     """Execute one LLM generation in the background, decoupled from client socket lifetime."""
     story_id = job.story_id
@@ -2091,6 +2145,7 @@ def _run_generation_job(
             and bool(story.segments)
             and story.segments[-1].kind == "ai"
             and not settings.raw_model_output
+            and not replaced_wholesale
         )
         continue_recent = (
             [s.text for s in story.segments[-4:] if s.text.strip()]
@@ -2101,6 +2156,7 @@ def _run_generation_job(
         pre_removed_sentences: list[str] = []
 
         collected_tokens: list[str] = []
+        collected_chars = 0
         collected_reasoning: list[str] = []
         finish_reason: str | None = None
         cancelled = False
@@ -2129,6 +2185,7 @@ def _run_generation_job(
             max_content_tokens: int | None = None,
         ) -> tuple[bool, str | None, bool]:
             """Stream one /chat/completions turn, returning (ok, finish_reason, cancelled)."""
+            nonlocal collected_chars
             conn: http.client.HTTPConnection | None = None
             turn_finish_reason: str | None = None
             content_tokens_seen = 0
@@ -2188,8 +2245,9 @@ def _run_generation_job(
                     tok = delta.get("content")
                     if tok:
                         collected_tokens.append(tok)
+                        collected_chars += len(tok)
                         if not prefix_flushed:
-                            if len("".join(collected_tokens)) >= 100:
+                            if collected_chars >= 100:
                                 _flush_continue_prefix()
                         else:
                             job.emit("token", {"token": tok})
@@ -2280,7 +2338,7 @@ def _run_generation_job(
             with get_story_lock(story_id):
                 latest = load_story(story_id)
                 if latest is not None:
-                    if full_text and not latest.settings.raw_model_output:
+                    if full_text and not latest.settings.raw_model_output and not replaced_wholesale:
                         recent_texts = [s.text for s in latest.segments[-4:] if s.text.strip()]
                         full_text, post_removed = remove_repeated_leading_sentences(
                             full_text, recent_texts
@@ -2292,7 +2350,7 @@ def _run_generation_job(
                     out_res = run_story_scripts(latest, "output", full_text)
                     final_out = out_res.get("text")
                     final_text = str(final_out).strip() if final_out is not None else ""
-                    if final_text:
+                    if final_text and not out_res.get("stop"):
                         if user_seg is None:
                             push_undo_snapshot(latest)
                         variants = (prior_variants + [final_text]) if prior_variants else [final_text]
@@ -2490,7 +2548,8 @@ def _parse_llm_tags_response(
     max_tags: int = 7,
     canonical_map: dict[str, str] | None = None,
 ) -> list[str]:
-    text = re.sub(r"<think>[\s\S]*?</think>", "", str(raw_text or ""), flags=re.IGNORECASE).strip()
+    text = re.sub(r"<think>[\s\S]*?</think>", "", str(raw_text or ""), flags=re.IGNORECASE)
+    text = re.sub(r"<think>[\s\S]*$", "", text, flags=re.IGNORECASE).strip()
     text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.IGNORECASE).strip()
     parsed: Any = None
     try:
@@ -2718,6 +2777,11 @@ def main() -> None:
         t = threading.Thread(target=srv.serve_forever, daemon=True)
         t.start()
         threads.append(t)
+
+    def _handle_sigterm(_signum, _frame) -> None:
+        raise KeyboardInterrupt()
+
+    signal.signal(signal.SIGTERM, _handle_sigterm)
 
     try:
         servers[0].serve_forever()

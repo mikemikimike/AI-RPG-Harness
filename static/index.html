@@ -17,7 +17,7 @@
           <div id="llm-pill" class="llm-pill offline hidden" title="Checking LLM..." aria-label="LLM status">
             <span class="dot"></span>
           </div>
-          <button id="btn-home" class="icon-btn" title="Home (Adventures & Scenarios)">
+          <button type="button" id="btn-home" class="icon-btn" title="Home (Adventures & Scenarios)">
             🏠<span class="btn-label-sm"> Home</span>
           </button>
           <span id="home-brand" class="home-brand">AI RPG Harness</span>
@@ -31,22 +31,23 @@
         </div>
 
         <div class="topbar-right">
-          <button id="btn-start-llm" class="secondary-btn hidden">
+          <button type="button" id="btn-start-llm" class="secondary-btn hidden">
             Start LLM
           </button>
-          <button id="btn-endpoint" class="icon-btn endpoint-btn offline" title="Switch LLM Endpoint or Model" aria-label="Model Endpoint">
+          <button type="button" id="btn-endpoint" class="icon-btn endpoint-btn offline" title="Switch LLM Endpoint or Model" aria-label="Model Endpoint">
             <span class="dot"></span><span id="endpoint-btn-label">Model</span>
           </button>
+          <button type="button" id="community-status-pill" class="community-status-pill hidden" title="Active community scripts (click to open Scripts)"></button>
           <button type="button" id="btn-undo" class="icon-btn topbar-icon-btn hidden" title="Undo last change" aria-label="Undo">
             ↶
           </button>
           <button type="button" id="btn-redo" class="icon-btn topbar-icon-btn hidden" title="Redo undone change" aria-label="Redo">
             ↷
           </button>
-          <button id="btn-context" class="icon-btn hidden" title="Inspect Prompt & Token Usage" aria-label="Context">
+          <button type="button" id="btn-context" class="icon-btn hidden" title="Inspect Prompt & Token Usage" aria-label="Context">
             🔍<span class="btn-label-sm"> Context</span>
           </button>
-          <button id="btn-settings" class="icon-btn hidden" title="Adventure &amp; AI Settings" aria-label="Settings">
+          <button type="button" id="btn-settings" class="icon-btn hidden" title="Adventure &amp; AI Settings" aria-label="Settings">
             ⚙<span class="btn-label-sm"> Settings</span>
           </button>
         </div>
@@ -137,12 +138,16 @@
             </div>
 
             <div id="home-pane-adventures" class="home-pane">
-              <div id="home-adventures-grid" class="home-grid"></div>
+              <div id="home-adventures-grid" class="home-grid">
+                <div class="empty-state">Loading adventures...</div>
+              </div>
             </div>
 
             <div id="home-pane-scenarios" class="home-pane hidden">
               <div id="home-active-tags" class="home-active-tags hidden"></div>
-              <div id="home-scenarios-grid" class="home-grid"></div>
+              <div id="home-scenarios-grid" class="home-grid">
+                <div class="empty-state">Loading scenarios...</div>
+              </div>
             </div>
           </div>
         </section>
@@ -211,11 +216,11 @@
                     ✏️
                   </button>
                 </div>
-                <button type="button" id="btn-continue" class="ghost-btn" title="Let AI continue without input">
-                  ▶ Continue
-                </button>
                 <button type="button" id="btn-erase" class="ghost-btn" title="Erase last action (undoable)">
                   ⌫ Erase
+                </button>
+                <button type="button" id="btn-continue" class="ghost-btn" title="Let AI continue without input">
+                  ▶ Continue
                 </button>
               </div>
             </div>
@@ -284,7 +289,7 @@
         <aside id="drawer-settings" class="drawer drawer-right hidden">
           <div class="drawer-header">
             <h2>Settings</h2>
-            <button id="btn-close-settings" class="close-btn" aria-label="Close">×</button>
+            <button type="button" id="btn-close-settings" class="close-btn" aria-label="Close">×</button>
           </div>
 
           <div class="drawer-tabs drawer-tabs-2 settings-main-tabs" role="tablist" aria-label="Settings sections">
@@ -671,7 +676,7 @@
             <h2 id="scenario-modal-title">Create Scenario</h2>
             <p class="modal-subtitle">Create or edit a scenario with a name, opening message, instructions, and optional story cards.</p>
           </div>
-          <button id="btn-close-scenarios" class="close-btn" aria-label="Close">×</button>
+          <button type="button" id="btn-close-scenarios" class="close-btn" aria-label="Close">×</button>
         </div>
 
         <div class="modal-body">
@@ -856,7 +861,7 @@
             <h2 id="context-modal-title">Context Viewer</h2>
             <p id="context-total-summary" class="modal-subtitle">Inspecting prompt tokens...</p>
           </div>
-          <button id="btn-close-context" class="close-btn" aria-label="Close">×</button>
+          <button type="button" id="btn-close-context" class="close-btn" aria-label="Close">×</button>
           <div class="modal-header-actions">
             <button type="button" id="btn-context-next" class="chip-btn active">Next Turn</button>
             <button type="button" id="btn-context-last" class="chip-btn">Last Generation</button>
@@ -874,7 +879,7 @@
             <h2 id="scenario-preview-title">Scenario</h2>
             <p id="scenario-preview-type" class="modal-subtitle"></p>
           </div>
-          <button id="btn-close-scenario-preview" class="close-btn" aria-label="Close">×</button>
+          <button type="button" id="btn-close-scenario-preview" class="close-btn" aria-label="Close">×</button>
         </div>
         <div class="scenario-preview-body">
           <div id="scenario-preview-tags" class="card-tags hidden"></div>
@@ -905,7 +910,7 @@
             <h2 id="play-setup-title">Start Adventure</h2>
             <p id="play-setup-subtitle" class="modal-subtitle"></p>
           </div>
-          <button id="btn-close-play-setup" class="close-btn" aria-label="Close">×</button>
+          <button type="button" id="btn-close-play-setup" class="close-btn" aria-label="Close">×</button>
           <div class="modal-header-actions play-setup-header-actions">
             <div class="play-setup-script-pills" role="group" aria-label="Optional Scripts">
               <button
@@ -949,7 +954,7 @@
               Write JS modifiers using const modifier = (text) =&gt; { ... return { text }; }; modifier(text)
             </p>
           </div>
-          <button id="btn-close-script-editor" class="close-btn" aria-label="Close">×</button>
+          <button type="button" id="btn-close-script-editor" class="close-btn" aria-label="Close">×</button>
         </div>
 
         <div class="script-editor-body">
@@ -1007,7 +1012,7 @@
               Import directly from a play.aidungeon.com Scenario URL (via Playwright), or upload/paste an exported JSON file (metadata.json).
             </p>
           </div>
-          <button id="btn-close-import" class="close-btn" aria-label="Close">×</button>
+          <button type="button" id="btn-close-import" class="close-btn" aria-label="Close">×</button>
         </div>
         <div class="play-setup-body">
           <div class="import-url-section">
@@ -1053,7 +1058,7 @@
               Switch between local servers (llama.cpp, Ollama, LM Studio) or remote OpenAI-compatible APIs.
             </p>
           </div>
-          <button id="btn-close-endpoint" class="close-btn" aria-label="Close">×</button>
+          <button type="button" id="btn-close-endpoint" class="close-btn" aria-label="Close">×</button>
         </div>
         <div class="play-setup-body">
           <div class="form-field">

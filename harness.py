@@ -68,7 +68,7 @@ VALID_PLAYER_MODES = ("say", "do", "story")
 
 
 def _convert_first_person_to_second(text: str) -> str:
-    """Convert first-person pronouns/verbs in `do` mode into second-person."""
+    """Convert first-person pronouns/verbs in `do` mode into second-person (skipping quoted speech)."""
     replacements = [
         (r"\bi['’]m\b", "you're"),
         (r"\bi['’]ve\b", "you've"),
@@ -78,14 +78,18 @@ def _convert_first_person_to_second(text: str) -> str:
         (r"\bi\s+wasn['’]t\b", "you weren't"),
         (r"\bi\s+was\b", "you were"),
         (r"\bi\b", "you"),
+        (r"\bme\b", "you"),
         (r"\bmyself\b", "yourself"),
         (r"\bmine\b", "yours"),
         (r"\bmy\b", "your"),
     ]
-    out = text
-    for pattern, repl in replacements:
-        out = re.sub(pattern, repl, out, flags=re.IGNORECASE)
-    return out
+    parts = re.split(r'("[^"]*"|“[^”]*”)', text)
+    for i in range(0, len(parts), 2):
+        seg = parts[i]
+        for pattern, repl in replacements:
+            seg = re.sub(pattern, repl, seg, flags=re.IGNORECASE)
+        parts[i] = seg
+    return "".join(parts)
 
 
 def format_player_text(
@@ -100,11 +104,10 @@ def format_player_text(
         return ""
 
     if mode == "say":
-        if len(text) >= 2 and (
-            (text.startswith('"') and text.endswith('"'))
-            or (text.startswith("'") and text.endswith("'"))
-        ):
-            text = text[1:-1].strip()
+        if len(text) >= 2 and text[0] in ('"', "'") and text[-1] == text[0]:
+            inner = text[1:-1]
+            if text[0] not in inner:
+                text = inner.strip()
         if third_person:
             name = character_name.strip()
             if name:
@@ -115,7 +118,7 @@ def format_player_text(
     if mode == "do":
         if third_person:
             subject = character_name.strip() or "They"
-            stripped = re.sub(r"^(?:i|you)\b\s*", "", text, flags=re.IGNORECASE).strip()
+            stripped = re.sub(r"^(?:i|you)\b(?!['’])\s*", "", text, flags=re.IGNORECASE).strip()
             if not stripped:
                 stripped = text
             if character_name.strip() and re.match(
@@ -1029,7 +1032,11 @@ class Story:
 def estimate_tokens(text: str) -> int:
     if not text:
         return 0
-    return max(1, (len(text) + 3) // 4)
+    if text.isascii():
+        return max(1, (len(text) + 3) // 4)
+    ascii_chars = sum(1 for c in text if ord(c) < 128)
+    non_ascii = len(text) - ascii_chars
+    return max(1, (ascii_chars + 3) // 4 + non_ascii)
 
 
 def _trim_to_token_budget(text: str, budget_tokens: int) -> str:
@@ -1037,8 +1044,19 @@ def _trim_to_token_budget(text: str, budget_tokens: int) -> str:
         return ""
     if estimate_tokens(text) <= budget_tokens:
         return text
-    max_chars = budget_tokens * 4
-    return text[:max_chars].rstrip()
+    lo, hi = 0, min(len(text), budget_tokens * 4)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if estimate_tokens(text[:mid]) <= budget_tokens:
+            lo = mid
+        else:
+            hi = mid - 1
+    cut = text[:lo]
+    if lo < len(text) and cut and not cut[-1].isspace() and not text[lo].isspace():
+        last_ws = max(cut.rfind(" "), cut.rfind("\n"), cut.rfind("\t"))
+        if last_ws > len(cut) // 2:
+            cut = cut[:last_ws]
+    return cut.rstrip()
 
 
 def trim_incomplete_sentence(text: str) -> str:
@@ -1629,6 +1647,7 @@ def build_context_plan(
     retry_instructions: str = "",
     previous_draft: str = "",
     max_context_limit: int | None = None,
+    thinking_active: bool | None = None,
 ) -> dict[str, Any]:
     """
     Build the prompt messages and full Context Viewer breakdown following
@@ -1782,6 +1801,26 @@ def build_context_plan(
     system_parts = []
     if used_instructions:
         system_parts.append(used_instructions)
+    if not story.settings.raw_model_output:
+        out_toks = max(1, int(story.settings.max_tokens))
+        out_words = max(1, round(out_toks * 0.75))
+        eff = (
+            story.settings.reasoning_effort
+            or ("medium" if story.settings.enable_thinking else "off")
+        ).strip().lower()
+        is_thinking = thinking_active if thinking_active is not None else (eff != "off")
+        budget_lines = [
+            f"Output limit: ~{out_toks} tokens (~{out_words} words). Pace your response to finish cleanly before the limit."
+        ]
+        if is_thinking:
+            t_max = story.settings.thinking_max_tokens
+            if t_max is not None and int(t_max) > 0:
+                budget_lines.append(
+                    f"Thinking limit: ~{int(t_max)} tokens. Keep reasoning concise and leave room for the response."
+                )
+            else:
+                budget_lines.append("Thinking limit: unlimited.")
+        system_parts.append("## Response Budget\n" + "\n".join(budget_lines))
     if used_summary:
         system_parts.append(f"## Story Summary\n{used_summary}")
     if used_world_desc:
@@ -1919,10 +1958,12 @@ def build_context_plan(
         messages[-1]["content"] = f"{context_block}\n\n{messages[-1]['content']}"
 
     script_stop = False
+    replaced_wholesale = False
     if apply_context_scripts and any(s.get("context", "").strip() for s in _active_scripts_for_story(story)):
         mem_prefix = (used_plot + "\n\n") if used_plot else ""
+        story_marker = "Recent Story:\n"
         body_text = "\n\n".join(m["content"] for m in messages[1:])
-        full_ctx = mem_prefix + body_text
+        full_ctx = mem_prefix + story_marker + body_text
         res = run_story_scripts(
             story,
             "context",
@@ -1951,25 +1992,34 @@ def build_context_plan(
                 if mem_prefix:
                     if modified_ctx.startswith(mem_prefix):
                         modified_body = modified_ctx[len(mem_prefix):]
-                    elif body_text and body_text in modified_ctx:
-                        sep_idx = modified_ctx.find(body_text)
-                        new_plot = modified_ctx[:sep_idx].strip()
-                        modified_body = modified_ctx[sep_idx:]
-                        old_section = f"## Plot Essentials\n{used_plot}"
-                        if old_section in messages[0]["content"]:
-                            replacement_sec = f"## Plot Essentials\n{new_plot}" if new_plot else ""
-                            messages[0]["content"] = (
-                                messages[0]["content"].replace(old_section, replacement_sec, 1).strip()
-                            )
-                        elif new_plot:
-                            messages[0]["content"] = (
-                                messages[0]["content"] + f"\n\n## Plot Essentials\n{new_plot}"
-                            )
+                    else:
+                        sep_idx = -1
+                        if story_marker in modified_ctx:
+                            sep_idx = modified_ctx.find(story_marker)
+                        elif body_text and body_text in modified_ctx:
+                            sep_idx = modified_ctx.find(body_text)
+                        if sep_idx >= 0:
+                            new_plot = modified_ctx[:sep_idx].strip()
+                            modified_body = modified_ctx[sep_idx:]
+                            old_section = f"## Plot Essentials\n{used_plot}"
+                            if old_section in messages[0]["content"]:
+                                replacement_sec = f"## Plot Essentials\n{new_plot}" if new_plot else ""
+                                messages[0]["content"] = (
+                                    messages[0]["content"].replace(old_section, replacement_sec, 1).strip()
+                                )
+                            elif new_plot:
+                                messages[0]["content"] = (
+                                    messages[0]["content"] + f"\n\n## Plot Essentials\n{new_plot}"
+                                )
+                if modified_body.startswith(story_marker):
+                    modified_body = modified_body[len(story_marker):]
                 if len(messages) > 2:
                     if body_text and body_text in modified_body:
                         pos = modified_body.find(body_text)
                         prefix_added = modified_body[:pos]
                         suffix_added = modified_body[pos + len(body_text):]
+                        if prefix_added == story_marker:
+                            prefix_added = ""
                         if prefix_added:
                             messages[1]["content"] = prefix_added + messages[1]["content"]
                         if suffix_added:
@@ -2063,6 +2113,7 @@ def build_context_plan(
         "reserved_response_tokens": story.settings.max_tokens,
         "messages": messages,
         "script_stop": script_stop,
+        "replaced_wholesale": replaced_wholesale,
     }
 
 
@@ -2149,6 +2200,21 @@ def _fetch_community_source(raw_base: str, filename: str, timeout: int = 20) -> 
         raise RuntimeError(f"Failed to download {filename} from {url}: {e}") from e
 
 
+_AUTO_CARDS_DEFAULT_TUNINGS: tuple[tuple[str, str], ...] = (
+    ("DEFAULT_CARD_CREATION_COOLDOWN: 40", "DEFAULT_CARD_CREATION_COOLDOWN: 12"),
+    ("DEFAULT_DETECT_TITLES_FROM_INPUTS: false", "DEFAULT_DETECT_TITLES_FROM_INPUTS: true"),
+    ("DEFAULT_NEW_CARDS_DO_MEMORY_UPDATES: false", "DEFAULT_NEW_CARDS_DO_MEMORY_UPDATES: true"),
+)
+
+
+def _tune_auto_cards_defaults(lib: str) -> str:
+    """Apply smoother local-play defaults to upstream Auto-Cards library source."""
+    if all(old in lib for old, _ in _AUTO_CARDS_DEFAULT_TUNINGS):
+        for old, new in _AUTO_CARDS_DEFAULT_TUNINGS:
+            lib = lib.replace(old, new)
+    return lib
+
+
 def ensure_community_script(kind: str, *, include_ac: bool = False) -> Script:
     """Return (and cache locally from GitHub on first use) a community AI Dungeon script."""
     norm_kind = kind.strip().lower().replace("-", "_")
@@ -2159,9 +2225,13 @@ def ensure_community_script(kind: str, *, include_ac: bool = False) -> Script:
         combo_id = "community-inner-self-ac"
         existing_combo = load_script(combo_id)
         if existing_combo is not None:
+            tuned = _tune_auto_cards_defaults(existing_combo.library)
+            if tuned != existing_combo.library:
+                existing_combo.library = tuned
+                return save_script(existing_combo)
             return existing_combo
         base_is = ensure_community_script("inner_self", include_ac=False)
-        lib = base_is.library
+        lib = _tune_auto_cards_defaults(base_is.library)
         if "IS_AC_ENABLED_BY_DEFAULT: false" in lib:
             lib = lib.replace("IS_AC_ENABLED_BY_DEFAULT: false", "IS_AC_ENABLED_BY_DEFAULT: true", 1)
         else:
@@ -2185,6 +2255,10 @@ def ensure_community_script(kind: str, *, include_ac: bool = False) -> Script:
     meta = COMMUNITY_SCRIPTS[norm_kind]
     existing = load_script(meta["id"])
     if existing is not None:
+        tuned = _tune_auto_cards_defaults(existing.library)
+        if tuned != existing.library:
+            existing.library = tuned
+            return save_script(existing)
         return existing
 
     raw_base = meta["raw_base"]
@@ -2193,12 +2267,42 @@ def ensure_community_script(kind: str, *, include_ac: bool = False) -> Script:
         name=meta["name"],
         description=meta["description"],
         version=meta["version"],
-        library=_fetch_community_source(raw_base, "library.js"),
+        library=_tune_auto_cards_defaults(_fetch_community_source(raw_base, "library.js")),
         input=_fetch_community_source(raw_base, "input.js"),
         context=_fetch_community_source(raw_base, "context.js"),
         output=_fetch_community_source(raw_base, "output.js"),
     )
     return save_script(sc)
+
+
+def reconcile_community_scripts(attached: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Upgrade standalone Inner Self + Auto-Cards pairs to the coordinated combo script."""
+    items = _normalize_attached_scripts(attached)
+    ids = {s["script_id"] for s in items}
+    has_is = "community-inner-self" in ids
+    has_ac = "community-auto-cards" in ids
+    has_combo = "community-inner-self-ac" in ids
+    if not ((has_is and has_ac) or (has_combo and (has_is or has_ac))):
+        return items
+
+    community_ids = {"community-inner-self", "community-inner-self-ac", "community-auto-cards"}
+    if not has_combo:
+        try:
+            ensure_community_script("inner_self", include_ac=True)
+        except Exception:
+            return items
+
+    any_enabled = any(s.get("enabled", True) for s in items if s["script_id"] in community_ids)
+    result: list[dict[str, Any]] = []
+    inserted = False
+    for s in items:
+        if s["script_id"] in community_ids:
+            if not inserted:
+                result.append({"script_id": "community-inner-self-ac", "enabled": any_enabled})
+                inserted = True
+        else:
+            result.append(s)
+    return result[:10]
 
 
 def create_script(

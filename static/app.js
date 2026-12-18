@@ -39,6 +39,7 @@
     btnHome: document.getElementById("btn-home"),
     llmPill: document.getElementById("llm-pill"),
     btnStartLlm: document.getElementById("btn-start-llm"),
+    communityStatusPill: document.getElementById("community-status-pill"),
     btnEndpoint: document.getElementById("btn-endpoint"),
     endpointBtnLabel: document.getElementById("endpoint-btn-label"),
 
@@ -1074,25 +1075,57 @@
         nameBtn.className = "seg-action-btn";
         nameBtn.title = "Set or update Third Person character name";
         nameBtn.textContent = "Change Name";
-        nameBtn.onclick = async () => {
-          const next = window.prompt(
-            "Character Name (enables Third Person / character.name):",
-            state.currentStory?.character_name || ""
-          );
-          if (next === null) return;
-          await runStoryMutation(async (targetId) => {
-            const data = await api(`/api/stories/${encodeURIComponent(targetId)}`, {
-              method: "PATCH",
-              body: JSON.stringify({
-                character_name: next.trim(),
-                third_person: Boolean(next.trim()) || Boolean(state.currentStory?.third_person),
-              }),
-            });
-            if (state.currentStory?.id !== targetId) return;
-            state.currentStory = data.story;
-            populateSettingsPanel();
-            updateModeUI();
+        nameBtn.onclick = () => {
+          bar.innerHTML = "";
+          const nameInput = document.createElement("input");
+          nameInput.type = "text";
+          nameInput.className = "seg-name-inline-input";
+          nameInput.placeholder = "Character name";
+          nameInput.value = state.currentStory?.character_name || "";
+          const saveNameBtn = document.createElement("button");
+          saveNameBtn.type = "button";
+          saveNameBtn.className = "seg-action-btn";
+          saveNameBtn.textContent = "Save";
+          const cancelNameBtn = document.createElement("button");
+          cancelNameBtn.type = "button";
+          cancelNameBtn.className = "seg-action-btn";
+          cancelNameBtn.textContent = "Cancel";
+          const commitName = async () => {
+            const next = nameInput.value.trim();
+            saveNameBtn.disabled = true;
+            try {
+              await runStoryMutation(async (targetId) => {
+                const data = await api(`/api/stories/${encodeURIComponent(targetId)}`, {
+                  method: "PATCH",
+                  body: JSON.stringify({
+                    character_name: next,
+                    third_person: Boolean(next) || Boolean(state.currentStory?.third_person),
+                  }),
+                });
+                if (state.currentStory?.id !== targetId) return;
+                state.currentStory = data.story;
+                populateSettingsPanel();
+                updateModeUI();
+                renderSegmentActionBar();
+              });
+            } finally {
+              saveNameBtn.disabled = false;
+            }
+          };
+          saveNameBtn.onclick = commitName;
+          cancelNameBtn.onclick = () => renderSegmentActionBar();
+          nameInput.addEventListener("keydown", (e) => {
+            if (e.key === "Enter") {
+              e.preventDefault();
+              commitName();
+            } else if (e.key === "Escape") {
+              e.preventDefault();
+              renderSegmentActionBar();
+            }
           });
+          bar.append(nameInput, saveNameBtn, cancelNameBtn);
+          nameInput.focus();
+          nameInput.select();
         };
         bar.appendChild(nameBtn);
       }
@@ -1114,7 +1147,66 @@
     bar.classList.remove("hidden");
   }
 
+  function getInnerSelfConfiguredAgents(story) {
+    const names = [];
+    const seen = new Set();
+    const addName = (raw) => {
+      const cleaned = String(raw || "").replace(/^[-*•\d.)\s]+/, "").trim();
+      if (!cleaned) return;
+      const key = cleaned.toLowerCase();
+      if (seen.has(key)) return;
+      seen.add(key);
+      names.push(cleaned);
+    };
+    const cards = Array.isArray(story?.story_cards) ? story.story_cards : [];
+    const cfgCard = cards.find((c) => {
+      const t = String(c?.title || "").replace(/\s+/g, " ").trim().toLowerCase();
+      return t === "configure inner self";
+    });
+    if (cfgCard && typeof cfgCard.description === "string") {
+      const marker = "priority:";
+      const idx = cfgCard.description.toLowerCase().indexOf(marker);
+      if (idx !== -1) {
+        const tail = cfgCard.description.slice(idx + marker.length);
+        tail.split(/[,\n]/).forEach(addName);
+      }
+    }
+    const stateAgents = story?.script_state?.InnerSelf?.config?.agents;
+    if (Array.isArray(stateAgents)) {
+      stateAgents.forEach(addName);
+    }
+    return names;
+  }
+
+  function renderCommunityStatusPill() {
+    const pill = els.communityStatusPill;
+    if (!pill) return;
+    const story = state.currentStory;
+    if (state.activeView !== "play" || !story) {
+      pill.classList.add("hidden");
+      return;
+    }
+    const attached = Array.isArray(story.attached_scripts) ? story.attached_scripts : [];
+    const enabledIds = new Set(attached.filter((x) => x.enabled !== false).map((x) => x.script_id));
+    const ss = story.script_state && typeof story.script_state === "object" ? story.script_state : {};
+    const hasIS = enabledIds.has("community-inner-self") || enabledIds.has("community-inner-self-ac");
+    if (!hasIS) {
+      pill.classList.add("hidden");
+      return;
+    }
+    const activeAgent = typeof ss.InnerSelf?.agent === "string" ? ss.InnerSelf.agent.trim() : "";
+    const configuredAgents = getInnerSelfConfiguredAgents(story);
+    if (activeAgent || configuredAgents.length > 0) {
+      pill.classList.add("hidden");
+      return;
+    }
+    pill.textContent = "🎭 no NPCs";
+    pill.title = "Inner Self: add NPC names to Configure Inner Self card";
+    pill.classList.remove("hidden");
+  }
+
   function renderStoryFeed() {
+    renderCommunityStatusPill();
     const feed = els.storyFeed;
     feed.innerHTML = "";
 
@@ -1190,7 +1282,12 @@
         saveBtn.className = "primary-btn";
         saveBtn.textContent = "Save";
         saveBtn.onclick = async () => {
-          await saveEditedSegment(seg.id, ta.value);
+          saveBtn.disabled = true;
+          try {
+            await saveEditedSegment(seg.id, ta.value);
+          } finally {
+            saveBtn.disabled = false;
+          }
         };
 
         actions.append(cancelBtn, saveBtn);
@@ -1404,6 +1501,7 @@
     if (isChatSetup && state.chatSetup) {
       els.storyTitle.value = state.chatSetup.scenario.name || "New Adventure";
     }
+    renderCommunityStatusPill();
   }
 
   function matchesHomeSearch(parts, query) {
@@ -1484,7 +1582,12 @@
       delBtn.textContent = "Delete";
       delBtn.onclick = async (e) => {
         e.stopPropagation();
-        await deleteStoryById(item.id);
+        delBtn.disabled = true;
+        try {
+          await deleteStoryById(item.id);
+        } finally {
+          delBtn.disabled = false;
+        }
       };
 
       actions.append(delBtn);
@@ -1866,6 +1969,7 @@
       if (!window.confirm(`Delete scenario "${sc.name || "Untitled Scenario"}"? This cannot be undone.`)) {
         return;
       }
+      delBtn.disabled = true;
       try {
         await api(`/api/scenarios/${encodeURIComponent(sc.id)}`, { method: "DELETE" });
         if (state.editingScenarioId === sc.id) {
@@ -1874,6 +1978,8 @@
         await refreshScenariosList();
       } catch (err) {
         showError(err.message);
+      } finally {
+        delBtn.disabled = false;
       }
     };
 
@@ -2594,10 +2700,11 @@
     const keys = getChatSetupPlaceholderKeys(cs);
     if (cs.placeholderIndex < keys.length) {
       const key = keys[cs.placeholderIndex];
+      const prompt = key === "character.name" ? "Enter your character's name..." : key;
       return {
         kind: "placeholder",
         key,
-        prompt: key === "character.name" ? "Enter your character's name..." : key,
+        prompt,
       };
     }
     return null;
@@ -2720,26 +2827,20 @@
 
         const nextBtn = document.createElement("button");
         nextBtn.type = "button";
-        nextBtn.className = "primary-btn";
+        nextBtn.className = "secondary-btn";
         nextBtn.textContent = "Next →";
-        nextBtn.disabled = !inp.value.trim();
 
         inp.addEventListener("input", () => {
           cs.answers[q.key] = inp.value;
-          nextBtn.disabled = !inp.value.trim();
         });
         inp.addEventListener("keydown", (e) => {
           if (e.key === "Enter" && !e.shiftKey) {
             e.preventDefault();
-            if (inp.value.trim()) {
-              submitChatSetupAnswer(inp.value);
-            }
+            submitChatSetupAnswer(inp.value);
           }
         });
         nextBtn.addEventListener("click", () => {
-          if (inp.value.trim()) {
-            submitChatSetupAnswer(inp.value);
-          }
+          submitChatSetupAnswer(inp.value);
         });
 
         navRow.appendChild(nextBtn);
@@ -2888,11 +2989,11 @@
     const cs = state.chatSetup;
     if (!cs || cs.starting) return;
     const val = String(rawText || "").trim();
-    if (!val) return;
     const q = getChatSetupCurrentQuestion(cs);
     if (!q) return;
 
     if (q.kind === "choice") {
+      if (!val) return;
       let matched = null;
       if (/^\d+$/.test(val)) {
         const idx = Number.parseInt(val, 10) - 1;
@@ -4053,6 +4154,17 @@
       btn.classList.toggle("active", i === idx);
       btn.classList.toggle("passed", i < idx);
     });
+
+    const thinkingOff = idx === 0;
+    if (els.settingThinkingLimitSlider) {
+      els.settingThinkingLimitSlider.disabled = thinkingOff;
+    }
+    if (els.settingThinkingLimit) {
+      els.settingThinkingLimit.disabled = thinkingOff;
+    }
+    if (els.settingThinkingLimitControl) {
+      els.settingThinkingLimitControl.classList.toggle("disabled", thinkingOff);
+    }
   }
 
   function renderThinkingControlVisibility() {
@@ -4319,9 +4431,18 @@
             state.currentStory.story_cards = curCards;
           }
           if (curBuiltin) state.currentStory.builtin_script = curBuiltin;
-          if (curAttached) state.currentStory.attached_scripts = curAttached;
+          const serverAttached = Array.isArray(data.story.attached_scripts)
+            ? data.story.attached_scripts
+            : null;
+          if (serverAttached) {
+            state.currentStory.attached_scripts = serverAttached;
+            renderStoryScriptsPanel();
+          } else if (curAttached) {
+            state.currentStory.attached_scripts = curAttached;
+          }
           els.storyTitle.value = data.story.title || nextTitle;
           updateModeUI();
+          renderCommunityStatusPill();
           flashSavedStatus();
         }
       } while (adventureSaveQueued && state.currentStory?.id === targetId);
@@ -4923,14 +5044,21 @@
       closeScenarioModal();
     });
     els.btnSaveScenario.addEventListener("click", async () => {
+      els.btnSaveScenario.disabled = true;
+      els.btnSavePlayScenario.disabled = true;
       try {
         const sc = await saveScenarioForm();
         if (sc) closeScenarioModal();
       } catch (err) {
         showScenarioError(err.message);
+      } finally {
+        els.btnSaveScenario.disabled = false;
+        els.btnSavePlayScenario.disabled = false;
       }
     });
     els.btnSavePlayScenario.addEventListener("click", async () => {
+      els.btnSaveScenario.disabled = true;
+      els.btnSavePlayScenario.disabled = true;
       try {
         const sc = await saveScenarioForm();
         if (sc) {
@@ -4938,6 +5066,9 @@
         }
       } catch (err) {
         showScenarioError(err.message);
+      } finally {
+        els.btnSaveScenario.disabled = false;
+        els.btnSavePlayScenario.disabled = false;
       }
     });
     els.btnAutoTagScenario?.addEventListener("click", async () => {
@@ -5118,14 +5249,21 @@
 
     els.btnExportCards.addEventListener("click", async () => {
       if (!state.currentStory) return;
-      const data = await api(`/api/stories/${encodeURIComponent(state.currentStory.id)}/cards/export`);
-      const blob = new Blob([JSON.stringify(data.cards, null, 2)], { type: "application/json" });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = `${(state.currentStory.title || "story_cards").replace(/[^a-z0-9_-]/gi, "_")}_cards.json`;
-      a.click();
-      URL.revokeObjectURL(url);
+      els.btnExportCards.disabled = true;
+      try {
+        const data = await api(`/api/stories/${encodeURIComponent(state.currentStory.id)}/cards/export`);
+        const blob = new Blob([JSON.stringify(data.cards, null, 2)], { type: "application/json" });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = `${(state.currentStory.title || "story_cards").replace(/[^a-z0-9_-]/gi, "_")}_cards.json`;
+        a.click();
+        URL.revokeObjectURL(url);
+      } catch (err) {
+        showError(err.message);
+      } finally {
+        els.btnExportCards.disabled = false;
+      }
     });
 
     els.btnImportCards.addEventListener("click", () => {
@@ -5183,15 +5321,29 @@
       btn.disabled = true;
       btn.textContent = "Installing...";
       try {
+        if (!Array.isArray(state.currentStory.attached_scripts)) {
+          state.currentStory.attached_scripts = [];
+        }
+        const attached = state.currentStory.attached_scripts;
+        const hasIS = attached.some((x) => x.script_id === "community-inner-self" || x.script_id === "community-inner-self-ac");
+        const hasAC = attached.some((x) => x.script_id === "community-auto-cards" || x.script_id === "community-inner-self-ac");
+        const shouldCombo =
+          (kind === "inner_self" && hasAC) || (kind === "auto_cards" && hasIS);
+        const reqBody = shouldCombo
+          ? { kind: "inner_self", include_ac: true }
+          : { kind };
         const res = await api("/api/scripts/install-community", {
           method: "POST",
-          body: JSON.stringify({ kind }),
+          body: JSON.stringify(reqBody),
         });
         await refreshScriptsList();
         const sid = res.script?.id;
         if (sid) {
-          if (!Array.isArray(state.currentStory.attached_scripts)) {
-            state.currentStory.attached_scripts = [];
+          const communityIds = new Set(["community-inner-self", "community-inner-self-ac", "community-auto-cards"]);
+          if (sid === "community-inner-self-ac") {
+            state.currentStory.attached_scripts = state.currentStory.attached_scripts.filter(
+              (x) => !communityIds.has(x.script_id)
+            );
           }
           if (!state.currentStory.attached_scripts.some((x) => x.script_id === sid)) {
             state.currentStory.attached_scripts.push({ script_id: sid, enabled: true });
@@ -5216,32 +5368,58 @@
     els.btnAttachStoryScript.addEventListener("click", () => {
       if (!state.currentStory) return;
       const scriptId = els.storyAttachScriptSelect.value;
-      if (!scriptId) return;
+      if (!scriptId) {
+        showError("Select a script to attach.");
+        return;
+      }
       if (!Array.isArray(state.currentStory.attached_scripts)) state.currentStory.attached_scripts = [];
-      if (state.currentStory.attached_scripts.some((x) => x.script_id === scriptId)) return;
-      if (state.currentStory.attached_scripts.length >= 10) return;
+      if (state.currentStory.attached_scripts.some((x) => x.script_id === scriptId)) {
+        showError("That script is already attached.");
+        return;
+      }
+      if (state.currentStory.attached_scripts.length >= 10) {
+        showError("Maximum of 10 scripts can be attached to an adventure.");
+        return;
+      }
       state.currentStory.attached_scripts.push({ script_id: scriptId, enabled: true });
       renderStoryScriptsPanel();
+      renderCommunityStatusPill();
       persistAdventureSettings().catch((err) => showError(err.message));
     });
 
     els.btnAttachScenarioScript.addEventListener("click", () => {
       const scriptId = els.scenarioAttachScriptSelect.value;
-      if (!scriptId) return;
-      if (state.editingScenarioAttachedScripts.some((x) => x.script_id === scriptId)) return;
-      if (state.editingScenarioAttachedScripts.length >= 10) return;
+      if (!scriptId) {
+        showError("Select a script to attach.");
+        return;
+      }
+      if (state.editingScenarioAttachedScripts.some((x) => x.script_id === scriptId)) {
+        showError("That script is already attached.");
+        return;
+      }
+      if (state.editingScenarioAttachedScripts.length >= 10) {
+        showError("Maximum of 10 scripts can be attached to a scenario.");
+        return;
+      }
       state.editingScenarioAttachedScripts.push({ script_id: scriptId, enabled: true });
       renderScenarioScriptsPanel();
     });
 
     els.btnClearStoryLogs.addEventListener("click", async () => {
       if (!state.currentStory) return;
-      const data = await api(`/api/stories/${encodeURIComponent(state.currentStory.id)}`, {
-        method: "PATCH",
-        body: JSON.stringify({ clear_logs: true }),
-      });
-      state.currentStory = data.story;
-      renderStoryScriptsPanel();
+      els.btnClearStoryLogs.disabled = true;
+      try {
+        const data = await api(`/api/stories/${encodeURIComponent(state.currentStory.id)}`, {
+          method: "PATCH",
+          body: JSON.stringify({ clear_logs: true }),
+        });
+        state.currentStory = data.story;
+        renderStoryScriptsPanel();
+      } catch (err) {
+        showError(err.message);
+      } finally {
+        els.btnClearStoryLogs.disabled = false;
+      }
     });
 
     els.scriptHookTabs.forEach((tab) => {
@@ -5263,22 +5441,36 @@
 
     els.btnRunScriptTest.addEventListener("click", async () => {
       if (!state.scriptEditor) return;
-      state.scriptEditor.draft[state.scriptEditor.hook] = els.scriptCodeEditor.value;
+      const se = state.scriptEditor;
+      se.draft[se.hook] = els.scriptCodeEditor.value;
       const hook = els.scriptTestHook.value;
-      const res = await api("/api/scripts/test", {
-        method: "POST",
-        body: JSON.stringify({
-          hook,
-          code: state.scriptEditor.draft[hook] || "",
-          library: state.scriptEditor.draft.library || "",
-          text: els.scriptTestInput.value,
-          state: state.currentStory?.script_state || {},
-          story_cards: state.currentStory?.story_cards || [],
-          quests: state.currentStory?.quests || [],
-        }),
-      });
-      els.scriptTestOutput.textContent = JSON.stringify(res, null, 2);
-      els.scriptTestOutput.classList.remove("hidden");
+      const isScenarioTarget = se.target === "scenario_builtin";
+      const origLabel = els.btnRunScriptTest.textContent;
+      els.btnRunScriptTest.disabled = true;
+      els.btnRunScriptTest.textContent = "Testing...";
+      try {
+        const res = await api("/api/scripts/test", {
+          method: "POST",
+          body: JSON.stringify({
+            hook,
+            code: se.draft[hook] || "",
+            library: se.draft.library || "",
+            text: els.scriptTestInput.value,
+            state: isScenarioTarget ? {} : (state.currentStory?.script_state || {}),
+            story_cards: isScenarioTarget
+              ? (state.editingScenarioCards || [])
+              : (state.currentStory?.story_cards || []),
+            quests: isScenarioTarget ? [] : (state.currentStory?.quests || []),
+          }),
+        });
+        els.scriptTestOutput.textContent = JSON.stringify(res, null, 2);
+        els.scriptTestOutput.classList.remove("hidden");
+      } catch (err) {
+        showError(err.message);
+      } finally {
+        els.btnRunScriptTest.disabled = false;
+        els.btnRunScriptTest.textContent = origLabel;
+      }
     });
 
     els.btnSaveScriptEditor.addEventListener("click", async () => {
@@ -5291,53 +5483,73 @@
         els.scriptEditorModal.classList.add("hidden");
         return;
       }
-      if (se.target === "story_builtin" && state.currentStory) {
-        const targetId = state.currentStory.id;
-        state.currentStory.builtin_script = { ...se.draft };
-        const data = await api(`/api/stories/${encodeURIComponent(targetId)}`, {
-          method: "PATCH",
-          body: JSON.stringify({ builtin_script: state.currentStory.builtin_script }),
-        });
-        if (state.currentStory?.id === targetId) {
-          state.currentStory = data.story;
-          renderStoryScriptsPanel();
-          flashSavedStatus();
-        }
-        els.scriptEditorModal.classList.add("hidden");
-        return;
-      }
-      const payload = {
-        name: els.scriptMetaName.value.trim() || "Untitled Script",
-        version: els.scriptMetaVersion.value.trim() || "1.0",
-        description: els.scriptMetaDesc.value.trim(),
-        library: se.draft.library || "",
-        input: se.draft.input || "",
-        context: se.draft.context || "",
-        output: se.draft.output || "",
-      };
-      if (se.target === "new_reusable") {
-        const res = await api("/api/scripts", { method: "POST", body: JSON.stringify(payload) });
-        const scriptsRes = await api("/api/scripts");
-        state.scripts = scriptsRes.scripts || [];
-        if (state.currentStory) {
-          if (!Array.isArray(state.currentStory.attached_scripts)) state.currentStory.attached_scripts = [];
-          if (state.currentStory.attached_scripts.length < 10) {
-            state.currentStory.attached_scripts.push({ script_id: res.script.id, enabled: true });
+      const origLabel = els.btnSaveScriptEditor.textContent;
+      els.btnSaveScriptEditor.disabled = true;
+      els.btnSaveScriptEditor.textContent = "Saving...";
+      try {
+        if (se.target === "story_builtin" && state.currentStory) {
+          const targetId = state.currentStory.id;
+          const nextBuiltin = { ...se.draft };
+          const data = await api(`/api/stories/${encodeURIComponent(targetId)}`, {
+            method: "PATCH",
+            body: JSON.stringify({ builtin_script: nextBuiltin }),
+          });
+          if (state.currentStory?.id === targetId) {
+            state.currentStory = data.story;
+            renderStoryScriptsPanel();
+            flashSavedStatus();
           }
-          await persistAdventureSettings().catch((err) => showError(err.message));
+          els.scriptEditorModal.classList.add("hidden");
+          return;
         }
-      } else if (se.target === "reusable" && se.draft.id) {
-        await api(`/api/scripts/${encodeURIComponent(se.draft.id)}`, {
-          method: "PATCH",
-          body: JSON.stringify(payload),
-        });
-        const scriptsRes = await api("/api/scripts");
-        state.scripts = scriptsRes.scripts || [];
+        const payload = {
+          name: els.scriptMetaName.value.trim() || "Untitled Script",
+          version: els.scriptMetaVersion.value.trim() || "1.0",
+          description: els.scriptMetaDesc.value.trim(),
+          library: se.draft.library || "",
+          input: se.draft.input || "",
+          context: se.draft.context || "",
+          output: se.draft.output || "",
+        };
+        if (se.target === "new_reusable") {
+          const res = await api("/api/scripts", { method: "POST", body: JSON.stringify(payload) });
+          const scriptsRes = await api("/api/scripts");
+          state.scripts = scriptsRes.scripts || [];
+          if (state.currentStory) {
+            if (!Array.isArray(state.currentStory.attached_scripts)) state.currentStory.attached_scripts = [];
+            if (state.currentStory.attached_scripts.length < 10) {
+              state.currentStory.attached_scripts.push({ script_id: res.script.id, enabled: true });
+            }
+            await persistAdventureSettings();
+          }
+        } else if (se.target === "reusable" && se.draft.id) {
+          await api(`/api/scripts/${encodeURIComponent(se.draft.id)}`, {
+            method: "PATCH",
+            body: JSON.stringify(payload),
+          });
+          const scriptsRes = await api("/api/scripts");
+          state.scripts = scriptsRes.scripts || [];
+        }
+        renderStoryScriptsPanel();
+        renderScenarioScriptsPanel();
+        renderCommunityStatusPill();
+        els.scriptEditorModal.classList.add("hidden");
+      } catch (err) {
+        showError(err.message);
+      } finally {
+        els.btnSaveScriptEditor.disabled = false;
+        els.btnSaveScriptEditor.textContent = origLabel;
       }
-      renderStoryScriptsPanel();
-      renderScenarioScriptsPanel();
-      els.scriptEditorModal.classList.add("hidden");
     });
+
+    if (els.communityStatusPill) {
+      els.communityStatusPill.addEventListener("click", () => {
+        if (!state.currentStory) return;
+        els.drawerSettings.classList.remove("hidden");
+        const scriptsTab = document.querySelector('.drawer-tab[data-tab="scripts"]');
+        if (scriptsTab) scriptsTab.click();
+      });
+    }
 
     async function applyImportedScenarioToEditor(sc) {
       await refreshScenariosList();
@@ -5398,6 +5610,9 @@
         els.importError.classList.remove("hidden");
         return;
       }
+      els.btnConfirmImport.disabled = true;
+      const prevText = els.btnConfirmImport.textContent;
+      els.btnConfirmImport.textContent = "Importing...";
       try {
         const res = await api("/api/scenarios/import", {
           method: "POST",
@@ -5407,6 +5622,9 @@
       } catch (err) {
         els.importError.textContent = err.message;
         els.importError.classList.remove("hidden");
+      } finally {
+        els.btnConfirmImport.disabled = false;
+        els.btnConfirmImport.textContent = prevText;
       }
     });
 

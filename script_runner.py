@@ -431,7 +431,7 @@ def run_js_hook(
             input=json.dumps(payload),
             text=True,
             capture_output=True,
-            timeout=6.0,
+            timeout=8.0,
             env={},
         )
     except subprocess.TimeoutExpired:
