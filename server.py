@@ -73,6 +73,7 @@ from harness import (
     redo_story,
     register_tags_in_library,
     remove_repeated_leading_sentences,
+    resolve_safe_llm_ips,
     run_story_scripts,
     save_default_settings,
     save_endpoint_config,
@@ -153,6 +154,63 @@ def _llm_headers(api_key: str = "") -> dict[str, str]:
     return headers
 
 
+def _connect_pinned_host(host: str, port: int, timeout: Any, source_address: Any, create_conn: Any):
+    try:
+        ips = resolve_safe_llm_ips(host)
+    except ValueError as e:
+        raise urllib.error.URLError(str(e)) from e
+    if not ips:
+        raise OSError(f"Could not resolve host: {host}")
+    last_err: OSError | None = None
+    for ip_str in ips:
+        try:
+            return create_conn((ip_str, port), timeout, source_address)
+        except OSError as e:
+            last_err = e
+    assert last_err is not None
+    raise last_err
+
+
+class _PinnedHTTPConnection(http.client.HTTPConnection):
+    def connect(self):
+        self.sock = _connect_pinned_host(
+            self.host,
+            self.port,
+            self.timeout,
+            self.source_address,
+            self._create_connection,
+        )
+        if self._tunnel_host:
+            self._tunnel()
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    def connect(self):
+        self.sock = _connect_pinned_host(
+            self.host,
+            self.port,
+            self.timeout,
+            self.source_address,
+            self._create_connection,
+        )
+        if self._tunnel_host:
+            server_hostname = self._tunnel_host
+            self._tunnel()
+        else:
+            server_hostname = self.host
+        self.sock = self._context.wrap_socket(self.sock, server_hostname=server_hostname)
+
+
+class _PinnedHTTPHandler(urllib.request.HTTPHandler):
+    def http_open(self, req):
+        return self.do_open(_PinnedHTTPConnection, req)
+
+
+class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self, req):
+        return self.do_open(_PinnedHTTPSConnection, req, context=self._context)
+
+
 class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         try:
@@ -165,7 +223,11 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
         return redirected
 
 
-_SAFE_URL_OPENER = urllib.request.build_opener(_SafeRedirectHandler)
+_SAFE_URL_OPENER = urllib.request.build_opener(
+    _PinnedHTTPHandler,
+    _PinnedHTTPSHandler,
+    _SafeRedirectHandler,
+)
 
 
 def _safe_urlopen(req: urllib.request.Request, timeout: float = 3.0):
@@ -2124,7 +2186,6 @@ def _run_generation_job(
         active_url = str(cfg.get("llm_url") or LLM_URL).rstrip("/")
         api_key = str(cfg.get("api_key") or "")
         chat_url = _v1_url(active_url, "/chat/completions")
-        validate_llm_url(active_url)
 
         effort = (settings.reasoning_effort or ("medium" if settings.enable_thinking else "off")).strip().lower()
         if effort not in _CANONICAL_EFFORT_ORDER:
